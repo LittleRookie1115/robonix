@@ -244,6 +244,8 @@ pub(super) struct Owned {
     pub(super) segment: usize,
     /// The top-level step of the tree it is in.
     pub(super) child: usize,
+    /// Its place among the tree's steps, in the order they are numbered.
+    pub(super) index: usize,
     /// The clause it served: an index; the number of clauses for the return.
     pub(super) clause: usize,
     /// Whether it went to its clause out of the command's order (reading the date first).
@@ -253,7 +255,8 @@ pub(super) struct Owned {
 }
 
 /// The clause each step of a run served, in the order the steps are numbered.
-/// `places` are the map's places with their goals; `start` where the task began.
+/// `places` are the map's places with their goals (by name, and by Scene id
+/// where known); `start` where the task began.
 pub(super) fn owners(
     clauses: &[Clause],
     segments: &[Segment],
@@ -284,6 +287,7 @@ pub(super) fn owners(
                 out.push(Owned {
                     segment: s,
                     child: c,
+                    index: at - 1,
                     clause: if home { ret } else { owner },
                     aside,
                     step,
@@ -344,7 +348,17 @@ fn read(
     places: &HashMap<String, Point>,
     start: Option<Point>,
 ) -> Step {
-    let goal = crate::watch::position(&node["args"]["goal"]);
+    // A goal goal_region answered in the same tree is at the region it names,
+    // where `places` know it by id.
+    let goal = crate::watch::position(&node["args"]["goal"]).or_else(|| {
+        let var = node["args"]["goal"]["var"].as_str()?;
+        let reply = serde_json::from_str::<Value>(&segment.reply).ok()?;
+        let nodes = crate::speculation::do_nodes(&reply["rtdl"]);
+        let source = nodes
+            .into_iter()
+            .find(|n| n["bind"].as_str() == Some(var))?;
+        places.get(source["args"]["region_id"].as_str()?).copied()
+    });
     let near = |g: Point| {
         let near = places
             .iter()
@@ -696,6 +710,26 @@ mod tests {
         let clauses = split("Get a soju from the cabinet and place it on the bedside table");
         let progress = done(&clauses, &segments, &places, Some((0.0, 0.0)));
         assert_eq!(progress, [false, false, false]);
+    }
+
+    #[test]
+    fn a_drive_to_where_goal_region_answered_for_the_start_is_back() {
+        let (_, mut segments, mut places) = fetch();
+        let clauses = split("Find a cup in the kitchen then take it and throw it in the trash");
+        segments[1].reply = json!({"rtdl": {"op": "sequence", "children": [
+            {"op": "do", "cap": "pick", "args": {"object": "cup"}},
+            {"op": "do", "cap": "place", "args": {"target": "kitchen trash bin"}},
+            {"op": "do", "cap": "region", "args": {"region_id": "scene.poi.ip"}, "bind": "home"},
+            {"op": "do", "cap": "nav", "args": {"goal": {"var": "home", "path": ["goal"]}}},
+        ]}})
+        .to_string();
+        segments[1].contracts = ["x/pick", "x/place", "x/goal_region", "x/navigate"]
+            .map(String::from)
+            .into();
+        segments[1].signature = vec!["ok".into(); 4];
+        places.insert("scene.poi.ip".into(), (0.0, 0.0));
+        let progress = done(&clauses, &segments, &places, Some((0.0, 0.0)));
+        assert_eq!(progress, [true, true, true, true]);
     }
 
     #[test]

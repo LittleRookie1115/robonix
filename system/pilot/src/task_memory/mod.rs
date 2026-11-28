@@ -200,16 +200,21 @@ struct Source<'a> {
     spans: Vec<(String, String)>,
     /// Whether it is the kept tree whole, which may name earlier kept steps.
     whole: bool,
+    /// The kept steps it names outside itself, each with this run's step in its place.
+    ops: HashMap<String, String>,
 }
 
-/// A kept run's steps for one clause of its command, which can serve that
-/// clause of another command.
+/// A kept run's steps for a run of clauses of its command (most often one;
+/// more where the planner wrote them into one top-level step), which can
+/// serve those clauses of another command.
 #[derive(Clone, Debug)]
 struct Program {
     /// The kept run, an index into `TaskMemory::kept`.
     episode: usize,
-    /// The clause of its command, an index; the number of its clauses for its return.
+    /// Its first clause, an index into the kept command's clauses.
     clause: usize,
+    /// Its last clause; the number of the kept command's clauses for its return.
+    last: usize,
     /// Its steps, tree by tree: each tree's index in the run and the top-level
     /// steps of it that served the clause. Each part is served as a tree of its
     /// own, the next only if the last ended as it did in the kept run.
@@ -263,8 +268,8 @@ pub(crate) struct TaskMemory {
     /// The program being served part by part: its index, its next part, the
     /// clause of this command it serves, and its spans.
     in_clause: Option<(usize, usize, usize, Spans)>,
-    /// The clause of this command the reply served last serves, until Scene's check passes it.
-    serving_clause: Option<usize>,
+    /// The clauses of this command the reply served last serves, until Scene's check passes it.
+    serving_clauses: Vec<usize>,
     /// Where this run's robot was when the task began, if the state view knew.
     began_at: Option<Point>,
 }
@@ -343,7 +348,7 @@ impl TaskMemory {
             tried: HashSet::new(),
             served_clauses: HashSet::new(),
             in_clause: None,
-            serving_clause: None,
+            serving_clauses: Vec::new(),
             began_at: None,
         })
     }
@@ -451,11 +456,12 @@ impl TaskMemory {
         let reply = self.next(state, tasks.messages.len()).await?;
         match premises_hold(reply, executor, scene).await {
             Ok(checked) => {
-                self.served_clauses.extend(self.serving_clause.take());
+                self.served_clauses
+                    .extend(std::mem::take(&mut self.serving_clauses));
                 Some(checked)
             }
             Err(why) => {
-                self.serving_clause = None;
+                self.serving_clauses.clear();
                 self.in_clause = None;
                 self.serving = false;
                 if self.served_whole {
@@ -534,12 +540,17 @@ impl TaskMemory {
         };
         let aligned = self.aligned[at].clone();
         let kept = serde_json::from_str(&aligned.episode.segments[k].reply).unwrap_or_default();
+        let kept_trees = aligned.episode.segments.iter().zip(&self.run);
+        let ops = kept_trees
+            .flat_map(|(kept, now)| kept.op_ids.iter().cloned().zip(now.op_ids.iter().cloned()))
+            .collect();
         let source = Source {
             episode: &aligned.episode,
             segment: k,
             reply: kept,
             spans: aligned.spans.clone(),
             whole: true,
+            ops,
         };
         match self.instantiate(&source, state).await {
             Ok((reply, bound)) => {
@@ -592,14 +603,13 @@ impl TaskMemory {
                     "why": "the part served last did not end as in the kept run"}));
             }
         }
-        let mut places: HashMap<String, Point> =
-            self.run.iter().flat_map(|s| s.places.clone()).collect();
-        places.extend(places_listed(&state["places"]));
+        let places = self.places_now(state);
         let done = clauses::done(&clauses, &self.run, &places, self.began_at);
         let at = done.iter().position(|d| !d)?;
         if self.served_clauses.contains(&at) {
             return None;
         }
+        // A program serves this clause and those after it it covers, none served already.
         // What this run already did for the clause, which a program need not do again.
         let owned = clauses::owners(&clauses, &self.run, &places, self.began_at);
         let did: Vec<&str> = owned
@@ -614,6 +624,10 @@ impl TaskMemory {
                 continue;
             }
             let program = &self.programs[p];
+            let covers = at..=at + program.last - program.clause;
+            if covers.clone().any(|k| self.served_clauses.contains(&k)) {
+                continue;
+            }
             let kept = &self.kept[program.episode];
             let first = program.parts.iter().position(|(s, steps)| {
                 let kinds = clauses::acting_kinds(&kept.segments[*s], steps);
@@ -634,7 +648,8 @@ impl TaskMemory {
         None
     }
 
-    /// Part `part` of program `p` bound to this run as a tree, if it can serve.
+    /// Part `part` of program `p`, serving this command's clauses from `at`,
+    /// bound to this run as a tree, if it can serve.
     async fn serve_part(
         &mut self,
         clauses: &[Clause],
@@ -655,30 +670,43 @@ impl TaskMemory {
             "rtdl": {"op": "sequence", "children": children},
             "task_updates": [],
         });
+        let (ops, looked) = self.steps_by_role(&program, at, &reply["rtdl"], clauses, state);
+        let mut spans = spans;
+        for span in looked {
+            if !spans.iter().any(|(old, _)| *old == span.0) {
+                spans.push(span);
+            }
+        }
         let source = Source {
             episode: &episode,
             segment: *segment,
             reply,
             spans: spans.clone(),
             whole: false,
+            ops,
         };
+        let serves: Vec<usize> = (at..=at + program.last - program.clause).collect();
         match self.instantiate(&source, state).await {
             Ok((mut reply, bound)) => {
-                // What it says is this command's clause, not the kept one's.
-                let text = clauses.get(at).map_or("going back", |c| c.text.as_str());
+                // What it says is this command's clauses, not the kept ones.
+                let text = serves
+                    .iter()
+                    .map(|&k| clauses.get(k).map_or("going back", |c| c.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", then ");
                 reply["content"] = json!(format!("Next: {text}."));
                 reply["rtdl_description"] = json!(text);
                 reply["rtdl"]["description"] = json!(text);
                 log(json!({
                     "what": "serve", "tree": self.run.len(), "program": p, "part": part,
-                    "clause": at, "text": text, "kept_run": program.episode,
-                    "kept_clause": program.clause, "spans": spans, "bound": bound,
-                    "steps": steps.len(),
+                    "clauses": serves, "text": text, "kept_run": program.episode,
+                    "kept_clauses": [program.clause, program.last], "spans": spans,
+                    "bound": bound, "steps": steps.len(),
                 }));
                 if part + 1 < program.parts.len() {
                     self.in_clause = Some((p, part + 1, at, spans));
                 }
-                self.serving_clause = Some(at);
+                self.serving_clauses = serves;
                 self.serving = true;
                 self.served_whole = false;
                 Some(reply)
@@ -692,29 +720,132 @@ impl TaskMemory {
         }
     }
 
-    /// The kept programs that may serve clause `at` of this command (the
-    /// return for `clauses.len()`), with the spans to put in, best first: fewer
-    /// spans, then newer. The spans are those of every clause of the kept
-    /// command that aligns, at the same distance, with one of this command
-    /// around `at`: a step may name what an earlier clause did ("it").
-    fn programs_for(&self, clauses: &[Clause], at: usize) -> Vec<(usize, Vec<(String, String)>)> {
-        let mut out: Vec<(usize, usize, usize, Spans)> = Vec::new();
-        for (p, program) in self.programs.iter().enumerate() {
-            let kept = clauses::split(&self.kept[program.episode].command);
-            let ret = program.clause == kept.len();
-            if ret != (at == clauses.len()) {
-                continue;
-            }
-            let episode = &self.kept[program.episode];
-            let mut own = Vec::new();
-            if !ret {
-                match clauses::align_clause(&kept[program.clause], &clauses[at]) {
-                    Some(spans) if handled(episode, &spans) => own = spans,
-                    _ => continue,
+    /// The places this run knows with their goals: by name, from its trees'
+    /// state views and this round's, and by Scene id from this round's.
+    fn places_now(&self, state: &Value) -> HashMap<String, Point> {
+        let mut places: HashMap<String, Point> =
+            self.run.iter().flat_map(|s| s.places.clone()).collect();
+        places.extend(places_listed(&state["places"]));
+        let listed = state["places"].as_array().into_iter().flatten();
+        places.extend(listed.filter_map(|place| {
+            Some((place["id"].as_str()?.to_string(), position(&place["goal"])?))
+        }));
+        places
+    }
+
+    /// For each kept step `tree` names by op_id (an earlier tree's), this run's
+    /// step of the same role: the last that ended well of the same kind, in the
+    /// clause of this command at the same distance from `at` as the kept step's
+    /// clause from the program's first. With, where such a step looked for
+    /// something, what the kept one looked for and what this run's did, as a
+    /// span: "it" is what this run found.
+    fn steps_by_role(
+        &self,
+        program: &Program,
+        at: usize,
+        tree: &Value,
+        clauses: &[Clause],
+        state: &Value,
+    ) -> (HashMap<String, String>, Spans) {
+        let episode = &self.kept[program.episode];
+        let kept_clauses = clauses::split(&episode.command);
+        let kept_places: HashMap<String, Point> = episode
+            .segments
+            .iter()
+            .flat_map(|s| s.places.clone())
+            .collect();
+        let kept_start = episode.segments[0]
+            .robot
+            .or_else(|| kept_places.get("instruction point").copied());
+        let kept_owned =
+            clauses::owners(&kept_clauses, &episode.segments, &kept_places, kept_start);
+        let places = self.places_now(state);
+        let now_owned = clauses::owners(clauses, &self.run, &places, self.began_at);
+        let names = nodes(tree).into_iter().filter_map(|v| {
+            let fields = v.as_object()?;
+            let name = fields.get("var")?.as_str()?;
+            (crate::expression::is_reference(fields) && crate::rtdl_stream::is_op_id(name))
+                .then(|| name.to_string())
+        });
+        let mut out = HashMap::new();
+        let mut looked: Spans = Vec::new();
+        let label_of = |segment: &Segment, index: usize| {
+            let reply = serde_json::from_str::<Value>(&segment.reply).ok()?;
+            let nodes = crate::speculation::do_nodes(&reply["rtdl"]);
+            nodes.get(index)?["args"]["label"].as_str().map(norm_label)
+        };
+        for name in names {
+            let kept = kept_owned
+                .iter()
+                .find(|o| episode.segments[o.segment].op_ids.get(o.index) == Some(&name));
+            let Some(kept) = kept else { continue };
+            let clause = if kept.clause == kept_clauses.len() {
+                Some(clauses.len())
+            } else {
+                (at + kept.clause).checked_sub(program.clause)
+            };
+            let now = now_owned
+                .iter()
+                .rev()
+                .find(|o| Some(o.clause) == clause && o.step.kind == kept.step.kind && o.step.ok);
+            if let Some(now) = now
+                && let Some(op_id) = self.run[now.segment].op_ids.get(now.index)
+            {
+                out.insert(name, op_id.clone());
+                let kept_label = label_of(&episode.segments[kept.segment], kept.index);
+                let now_label = label_of(&self.run[now.segment], now.index);
+                if let (Some(old), Some(new)) = (kept_label, now_label)
+                    && old != new
+                {
+                    looked.push((old, new));
                 }
             }
-            // Clauses before it, back while they align; but not against what the
-            // clause served keeps or renames otherwise, nor two renamings of a word.
+        }
+        (out, looked)
+    }
+
+    /// The kept programs that may serve this command's clauses from `at` (the
+    /// return for `clauses.len()`), with the spans to put in, best first: more
+    /// clauses, then fewer spans, then newer. Each clause of a program aligns
+    /// with this command's at the same place (its spans naming places, people or
+    /// objects), and a program ending with the return ends this command too.
+    /// The spans add those of the kept clauses before it that align with this
+    /// command's, back from it ("it" is what an earlier clause found), but not
+    /// against what the program's clauses keep or rename otherwise, nor two
+    /// renamings of one word.
+    fn programs_for(&self, clauses: &[Clause], at: usize) -> Vec<(usize, Spans)> {
+        let mut out: Vec<(std::cmp::Reverse<usize>, usize, usize, usize, Spans)> = Vec::new();
+        for (p, program) in self.programs.iter().enumerate() {
+            let episode = &self.kept[program.episode];
+            let kept = clauses::split(&episode.command);
+            let len = program.last - program.clause + 1;
+            let ends_back = program.last == kept.len();
+            if (program.clause == kept.len()) != (at == clauses.len())
+                || (ends_back && at + len - 1 != clauses.len())
+                || (!ends_back && at + len > clauses.len())
+            {
+                continue;
+            }
+            let mut own: Spans = Vec::new();
+            let mut aligned = true;
+            for d in 0..len {
+                let (Some(k), Some(n)) = (kept.get(program.clause + d), clauses.get(at + d)) else {
+                    continue; // the return
+                };
+                match clauses::align_clause(k, n) {
+                    Some(spans) if handled(episode, &spans) => own.extend(spans),
+                    _ => aligned = false,
+                }
+            }
+            own.sort();
+            own.dedup();
+            if !aligned
+                || own
+                    .iter()
+                    .any(|(o, n)| own.iter().any(|(o2, n2)| o == o2 && n != n2))
+            {
+                continue;
+            }
             let mut context: Spans = Vec::new();
             let (mut i, mut j) = (program.clause.min(kept.len()), at.min(clauses.len()));
             while i > 0 && j > 0 {
@@ -724,25 +855,28 @@ impl TaskMemory {
                     None => break,
                 }
             }
-            let served = kept.get(program.clause).map_or("", |c| c.text.as_str());
+            let served: Vec<&str> = (program.clause..=program.last)
+                .filter_map(|k| kept.get(k).map(|c| c.text.as_str()))
+                .collect();
             let clashes: Vec<String> = context
                 .iter()
                 .filter(|(old, new)| context.iter().any(|(o, n)| o == old && n != new))
                 .map(|(old, _)| old.clone())
                 .collect();
             context.retain(|(old, new)| {
-                let kept_here =
-                    contains_word(served, old) && !own.contains(&(old.clone(), new.clone()));
+                let kept_here = served.iter().any(|text| contains_word(text, old))
+                    && !own.contains(&(old.clone(), new.clone()));
                 !clashes.contains(old) && !kept_here
             });
             let mut spans = own.clone();
             spans.extend(context);
             spans.sort();
             spans.dedup();
-            out.push((own.len(), usize::MAX - program.episode, p, spans));
+            let newer = usize::MAX - program.episode;
+            out.push((std::cmp::Reverse(len), own.len(), newer, p, spans));
         }
-        out.sort_by_key(|(n, newer, ..)| (*n, *newer));
-        out.into_iter().map(|(_, _, p, s)| (p, s)).collect()
+        out.sort_by_key(|(len, n, newer, ..)| (*len, *n, *newer));
+        out.into_iter().map(|(.., p, s)| (p, s)).collect()
     }
 
     /// `source`'s tree for this run, with the bindings made, for the record; or
@@ -773,8 +907,9 @@ impl TaskMemory {
             own_names(episode, &reply["rtdl"], &spans, &said)?;
         }
         let mut bound = serde_json::Map::new();
-        let places = Places::of(episode, state, &spans, rooms);
+        let mut places = Places::of(episode, state, &spans, rooms);
         let start = (episode.segments[0].robot.or(self.began_at), self.began_at);
+        places.start = self.began_at;
         let moves = goals(&places, &reply["rtdl"], &spans, &said, start, &mut bound)?;
         if places.changed
             && let Some(region) = regions(&reply["rtdl"])
@@ -790,19 +925,12 @@ impl TaskMemory {
             .objects(source, &spans, &places, state, &mut bound)
             .await?;
         ids.extend(objects);
-        let ops: HashMap<String, String> = if source.whole {
-            let kept_trees = episode.segments.iter().zip(&self.run);
-            kept_trees
-                .flat_map(|(kept, now)| kept.op_ids.iter().cloned().zip(now.op_ids.iter().cloned()))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let ops = &source.ops;
         let binds: HashSet<String> = crate::speculation::do_nodes(&reply["rtdl"])
             .iter()
             .filter_map(|node| node["bind"].as_str().map(String::from))
             .collect();
-        rewrite(&mut reply["rtdl"], &ids, &ops, &moves, &binds)?;
+        rewrite(&mut reply["rtdl"], &ids, ops, &moves, &binds)?;
         let picked = relabel.as_ref().map(|(_, now)| now.clone());
         if let Some((chosen, now)) = relabel {
             put_in(&mut reply, &[(chosen.clone(), now.clone())]);
@@ -810,16 +938,36 @@ impl TaskMemory {
         }
         if !source.whole {
             // A kept clause's object is this command's only where the command
-            // names it or the decision model picked it: the kept planner may have
-            // chosen it for a kind this command does not ask for.
+            // names it, the decision model picked it, this run found it, or the
+            // kept planner chose it for a kind of object this command names too.
             let mut now = labels_listed(&state["objects"]);
             for output in self.outputs.values() {
                 now.extend(labels_listed(
                     &serde_json::from_str(output).unwrap_or_default(),
                 ));
             }
+            // What this run's own steps found is what "it" may be.
+            let found: HashSet<String> = self
+                .outputs
+                .values()
+                .flat_map(|o| labels_listed(&serde_json::from_str(o).unwrap_or_default()))
+                .map(|(_, label)| norm_label(&label))
+                .collect();
+            // A label the kept planner chose for a kind of object this command names too.
+            let kinds: Vec<String> = clauses::split(&episode.command)
+                .iter()
+                .flat_map(|c| c.names().to_vec())
+                .filter(|name| !places.hold(name) && contains_word(&said, name))
+                .collect();
+            let chosen = |label: &str| {
+                !kinds.is_empty() && !contains_word(clauses::command_line(&episode.command), label)
+            };
             let foreign = labels_named(&reply, &now).into_iter().find(|label| {
-                label != "person" && !contains_word(&said, label) && picked.as_ref() != Some(label)
+                label != "person"
+                    && !contains_word(&said, label)
+                    && picked.as_ref() != Some(label)
+                    && !found.contains(label)
+                    && !chosen(label)
             });
             if let Some(label) = foreign {
                 return Err(format!(
@@ -1095,11 +1243,12 @@ impl TaskMemory {
     }
 }
 
-/// Each kept run's steps for each clause of its command (and its return): the
-/// top-level steps that served the clause, tree by tree, each part naming no
-/// step outside it, every step of it ended well (a find may have found
-/// nothing). A clause that shares a top-level step with another has none: its
-/// steps there would be served without the others they came with.
+/// Each kept run's steps for its clauses (and its return), in blocks: clauses
+/// whose steps share a top-level step make one block, with every clause between
+/// them. A block's program is its top-level steps, tree by tree, every step of
+/// them ended well (a find may have found nothing), naming no step outside them
+/// but by an op_id of an earlier tree (bound to this run's step of that role
+/// when served).
 fn programs(episodes: &[Episode]) -> Vec<Program> {
     let mut out = Vec::new();
     for (e, episode) in episodes.iter().enumerate() {
@@ -1113,25 +1262,38 @@ fn programs(episodes: &[Episode]) -> Vec<Program> {
             .robot
             .or_else(|| places.get("instruction point").copied());
         let owned = clauses::owners(&clauses, &episode.segments, &places, start);
-        for clause in 0..=clauses.len() {
+        // The clauses each top-level step's steps served, merged into blocks.
+        let mut block: Vec<usize> = (0..=clauses.len()).collect();
+        for o in &owned {
+            let mine = owned
+                .iter()
+                .filter(|x| x.segment == o.segment && x.child == o.child);
+            let (lo, hi) = mine.fold((o.clause, o.clause), |(lo, hi), x| {
+                (lo.min(x.clause), hi.max(x.clause))
+            });
+            let first = block[lo];
+            for b in &mut block[lo..=hi] {
+                *b = (*b).min(first);
+            }
+        }
+        for first in 0..=clauses.len() {
+            if block[first] != first {
+                continue;
+            }
+            let last = (first..=clauses.len())
+                .take_while(|&k| block[k] == first)
+                .last()
+                .unwrap_or(first);
             let mut at: Vec<(usize, usize)> = owned
                 .iter()
-                .filter(|o| o.clause == clause)
+                .filter(|o| (first..=last).contains(&o.clause))
                 .map(|o| (o.segment, o.child))
                 .collect();
             at.dedup();
-            let shared = at.iter().any(|&(s, c)| {
-                owned
-                    .iter()
-                    .any(|o| o.segment == s && o.child == c && o.clause != clause)
-            });
-            if shared {
-                continue;
-            }
             let mut parts: Vec<(usize, Vec<usize>)> = Vec::new();
             for (s, c) in at {
                 match parts.last_mut() {
-                    Some((last, steps)) if *last == s => steps.push(c),
+                    Some((seg, steps)) if *seg == s => steps.push(c),
                     _ => parts.push((s, vec![c])),
                 }
             }
@@ -1142,7 +1304,8 @@ fn programs(episodes: &[Episode]) -> Vec<Program> {
             {
                 out.push(Program {
                     episode: e,
-                    clause,
+                    clause: first,
+                    last,
                     parts,
                 });
             }
@@ -1169,7 +1332,7 @@ fn part_signature(segment: &Segment, steps: &[usize]) -> Vec<String> {
 }
 
 /// Whether top-level steps `steps` of kept tree `segment` ended well and name
-/// no step outside them.
+/// no step outside them but by op_id (an earlier tree's step).
 fn serves_alone(segment: &Segment, steps: &[usize]) -> bool {
     let Ok(reply) = serde_json::from_str::<Value>(&segment.reply) else {
         return false;
@@ -1201,7 +1364,9 @@ fn serves_alone(segment: &Segment, steps: &[usize]) -> bool {
         }
         at += dos.len();
     }
-    names.iter().all(|name| binds.contains(name))
+    names
+        .iter()
+        .all(|name| binds.contains(name) || crate::rtdl_stream::is_op_id(name))
 }
 
 /// `spans` with, for each place they rename, the room it stands in (`rooms_of`
@@ -1446,6 +1611,8 @@ struct Places<'a> {
     kept_goals: Vec<Value>,
     /// Each point of interest's room (`rooms_of` in the state view).
     room_of: HashMap<String, String>,
+    /// Where this task began, whose place every task may go back to.
+    start: Option<Point>,
 }
 
 impl<'a> Places<'a> {
@@ -1478,14 +1645,20 @@ impl<'a> Places<'a> {
             rooms,
             kept_goals,
             room_of,
+            start: None,
         };
         places.changed = spans.iter().any(|(old, _)| places.hold(old));
         places
     }
 
     /// Whether a served tree may name the place `name`: the command names it,
-    /// or it is the room of a place the command names or of a renamed one.
+    /// it is the room of a place the command names or of a renamed one, or it
+    /// is where the task began (every task ends going back there).
     fn named(&self, command: &str, name: &str) -> bool {
+        let start = self.goals.get(&name.to_lowercase());
+        if start.is_some_and(|g| self.start.is_some_and(|s| distance(*g, s) <= HOME_M)) {
+            return true;
+        }
         let in_named = self
             .room_of
             .iter()
@@ -2234,7 +2407,7 @@ mod tests {
             tried: HashSet::new(),
             served_clauses: HashSet::new(),
             in_clause: None,
-            serving_clause: None,
+            serving_clauses: Vec::new(),
             began_at: None,
         }
     }
@@ -2244,12 +2417,17 @@ mod tests {
     async fn bind(memory: &mut TaskMemory, state: &Value) -> Result<(Value, Value), String> {
         let aligned = memory.aligned[0].clone();
         let k = memory.run.len();
+        let kept_trees = aligned.episode.segments.iter().zip(&memory.run);
+        let ops = kept_trees
+            .flat_map(|(kept, now)| kept.op_ids.iter().cloned().zip(now.op_ids.iter().cloned()))
+            .collect();
         let source = Source {
             episode: &aligned.episode,
             segment: k,
             reply: serde_json::from_str(&aligned.episode.segments[k].reply).unwrap(),
             spans: aligned.spans.clone(),
             whole: true,
+            ops,
         };
         memory.instantiate(&source, state).await
     }
@@ -3084,6 +3262,137 @@ mod tests {
         memory.dispatched(&plan, &tree(""), &state);
         memory.ended("p0", &succeeded("{}"));
         assert!(memory.next(&state, 1).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn clauses_a_planner_wrote_together_serve_together_and_it_is_what_this_run_found() {
+        let goal = |x: f64, y: f64| json!({"pose": {"position": {"x": x, "y": y}}});
+        let tree =
+            |children: Value| json!({"rtdl": {"op": "sequence", "children": children}}).to_string();
+        let ok = |n: usize| vec!["ok".to_string(); n];
+        let go_find = Episode {
+            command: "Go to the bedroom then locate a toy and fetch it and deliver it to me".into(),
+            segments: vec![Segment {
+                reply: tree(json!([
+                    {"op": "do", "cap": "region", "args": {"region_id": "scene.region.b"}, "bind": "room"},
+                    {"op": "if", "condition": {"var": "room", "path": ["reachable"]}, "then": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "nav", "args": {"goal": {"var": "room", "path": ["goal"]}}},
+                        {"op": "do", "cap": "find", "args": {"label": "rubiks_cube", "region": "bedroom"}},
+                    ]}},
+                ])),
+                contracts: ["x/goal_region", "x/navigate", "x/find"]
+                    .map(String::from)
+                    .into(),
+                signature: ok(3),
+                op_ids: ["aa11-1", "aa11-2", "aa11-3"].map(String::from).into(),
+                places: HashMap::from([("bedroom".into(), (4.0, 4.0))]),
+                ..Default::default()
+            }],
+            when: 1.0,
+        };
+        let take_place = Episode {
+            command: "Locate a food in the living room then take it and place it on the shelf"
+                .into(),
+            segments: vec![
+                Segment {
+                    reply: tree(json!([
+                        {"op": "do", "cap": "nav", "args": {"goal": goal(-3.0, -2.0)}},
+                        {"op": "do", "cap": "find", "args": {"label": "instant_noodles", "region": "living room"}},
+                    ])),
+                    contracts: ["x/navigate", "x/find"].map(String::from).into(),
+                    signature: ok(2),
+                    op_ids: ["bb22-1", "bb22-2"].map(String::from).into(),
+                    places: HashMap::from([
+                        ("living room".into(), (-3.0, -2.0)),
+                        ("shelf".into(), (6.0, 6.0)),
+                    ]),
+                    ..Default::default()
+                },
+                Segment {
+                    reply: tree(json!([
+                        {"op": "do", "cap": "near", "args": {"object_id": {"var": "bb22-2", "path": ["objects", 0, "id"]}}, "bind": "g"},
+                        {"op": "if", "condition": {"var": "g", "path": ["reachable"]}, "then": {"op": "sequence", "children": [
+                            {"op": "do", "cap": "nav", "args": {"goal": {"var": "g", "path": ["goal"]}}},
+                            {"op": "do", "cap": "pick", "args": {"object": "instant_noodles"}},
+                            {"op": "do", "cap": "nav", "args": {"goal": goal(6.0, 6.0)}},
+                            {"op": "do", "cap": "place", "args": {"target": "shelf"}},
+                        ]}},
+                    ])),
+                    contracts: [
+                        "x/goal_near",
+                        "x/navigate",
+                        "x/pick",
+                        "x/navigate",
+                        "x/place",
+                    ]
+                    .map(String::from)
+                    .into(),
+                    signature: ok(5),
+                    op_ids: ["bb22-3", "bb22-4", "bb22-5", "bb22-6", "bb22-7"]
+                        .map(String::from)
+                        .into(),
+                    places: HashMap::from([("shelf".into(), (6.0, 6.0))]),
+                    ..Default::default()
+                },
+            ],
+            when: 2.0,
+        };
+        let kept = vec![go_find, take_place];
+        let command =
+            "Navigate to the bedroom then find a toy and grasp it and place it on the shelf";
+        let mut memory = memory(command, command, Vec::new());
+        memory.mode = Mode::Clauses;
+        memory.aligned.clear();
+        memory.programs = programs(&kept);
+        memory.kept = kept;
+        let state = json!({
+            "objects": {"bedroom": [{"id": "scene.object.7", "label": "rubiks_cube"}]},
+            "places": [
+                {"id": "scene.region.b", "name": "bedroom", "goal": goal(4.0, 4.0)},
+                {"name": "shelf", "goal": goal(6.0, 6.0)},
+            ],
+        });
+        // Going to the bedroom and looking for the toy, one tree as the kept planner wrote them.
+        let first = memory.next(&state, 1).await.unwrap();
+        assert_eq!(
+            first["content"],
+            "Next: Navigate to the bedroom, then find a toy."
+        );
+        let mut plan = plan("p1", "cc33-1", "x/goal_region");
+        for (op, contract) in [("cc33-2", "x/navigate"), ("cc33-3", "x/find")] {
+            plan.nodes.push(RtdlNode {
+                node_kind: RTDL_DO,
+                op_id: op.into(),
+                call: Some(CapabilityCall {
+                    contract_id: contract.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        memory.dispatched(&plan, &first.to_string(), &state);
+        let found =
+            json!({"objects": [{"id": "scene.object.7", "label": "rubiks_cube"}]}).to_string();
+        let results: Vec<RtdlNodeState> = (0..3)
+            .flat_map(|i| {
+                succeeded(if i == 2 { &found } else { "{}" })
+                    .into_iter()
+                    .map(move |mut r| {
+                        r.node_index = i;
+                        r
+                    })
+            })
+            .collect();
+        memory.ended("p1", &results);
+        // Taking it and placing it on the shelf, from another kept run: its step
+        // names this run's find, and what it picks is what this run found.
+        let second = memory.next(&state, 1).await.unwrap();
+        let text = second.to_string();
+        assert!(text.contains("cc33-3"), "{text}");
+        assert!(
+            text.contains("rubiks_cube") && !text.contains("instant_noodles"),
+            "{text}"
+        );
     }
 
     #[test]
