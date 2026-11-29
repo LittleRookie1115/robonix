@@ -497,12 +497,21 @@ impl TaskMemory {
     }
 
     /// The trees of kept run `a` this run follows, in order: with
-    /// [`Mode::Clauses`] all but those in which a step failed (this run goes
-    /// on to what was done after the failure), else all.
+    /// [`Mode::Clauses`] all but those in which a step failed, or a look found
+    /// nothing and the next tree looked again the same way (this run goes on
+    /// to what was done after them), else all.
     fn followed(&self, a: &Aligned) -> Vec<usize> {
-        let failed = |s: &Segment| s.signature.iter().any(|step| step == "failed");
-        (0..a.episode.segments.len())
-            .filter(|&s| self.mode != Mode::Clauses || !failed(&a.episode.segments[s]))
+        let trees = &a.episode.segments;
+        let failed = |s: usize| trees[s].signature.iter().any(|step| step == "failed");
+        // A look that found nothing, looked again the same way in the next tree.
+        let repeated = |s: usize| {
+            trees[s].signature.iter().any(|step| step == "empty")
+                && trees
+                    .get(s + 1)
+                    .is_some_and(|next| next.contracts == trees[s].contracts)
+        };
+        (0..trees.len())
+            .filter(|&s| self.mode != Mode::Clauses || !(failed(s) || repeated(s)))
             .collect()
     }
 
@@ -1622,7 +1631,8 @@ impl TaskMemory {
 /// share a top-level step make one block, with every clause between them; each
 /// run of clauses within a block has a program: their steps, tree by tree, cut
 /// out of the trees the planner wrote ([`clauses::slice`]), but for the trees
-/// in which one of them failed (the planner tried again), every step
+/// in which one of them failed or a look found nothing that the next tree
+/// repeats (the planner tried again), every step
 /// ended well (a find may have found nothing), each clause ended by a step of
 /// its own ([`Clause::ended_by`]), naming no step outside them but by an op_id
 /// of an earlier tree (bound to this run's step of that role when served).
@@ -1707,6 +1717,35 @@ fn program(
         .into_iter()
         .zip(covers)
         .filter(|(part, _)| ended_well(part))
+        .unzip();
+    // Nor a look that found nothing where the next part looks again the same way.
+    let kinds = |(s, steps): &(usize, Vec<usize>)| -> Vec<String> {
+        steps
+            .iter()
+            .map(|&i| clauses::kind_of(&episode.segments[*s], i))
+            .collect()
+    };
+    let repeated: Vec<bool> = (0..parts.len())
+        .map(|k| {
+            let (s, steps) = &parts[k];
+            let empty = steps.iter().any(|&i| {
+                episode.segments[*s]
+                    .signature
+                    .get(i)
+                    .is_some_and(|e| e == "empty")
+            });
+            empty
+                && parts
+                    .get(k + 1)
+                    .is_some_and(|next| kinds(next) == kinds(&parts[k]))
+        })
+        .collect();
+    let (parts, covers): (Vec<_>, Vec<_>) = parts
+        .into_iter()
+        .zip(covers)
+        .zip(repeated)
+        .filter(|(_, repeated)| !repeated)
+        .map(|(kept, _)| kept)
         .unzip();
     // Each clause's work was done by its own steps (not, say, a find that found
     // nothing before the planner took an object it knew of).
@@ -4086,6 +4125,17 @@ mod tests {
         let take = programs(&kept).into_iter().find(|p| p.clause == 0).unwrap();
         assert_eq!(take.parts, [(0, vec![0, 1]), (2, vec![0, 1, 2])]);
         assert_eq!(take.shape, "Take: navigate find goal_near navigate pick");
+        // Looks that found nothing and were made again the same way are not repeated.
+        let mut looked = kept.clone();
+        let mut empty = looked[0].segments[0].clone();
+        empty.signature = vec!["ok".into(), "empty".into()];
+        looked[0].segments.insert(0, empty.clone());
+        looked[0].segments.insert(0, empty);
+        let take = programs(&looked)
+            .into_iter()
+            .find(|p| p.clause == 0)
+            .unwrap();
+        assert_eq!(take.parts, [(2, vec![0, 1]), (4, vec![0, 1, 2])]);
     }
 
     #[test]
@@ -4107,6 +4157,9 @@ mod tests {
         assert_eq!(memory.followed(&memory.aligned[0]), [0, 1, 2]);
         memory.mode = Mode::Clauses;
         assert_eq!(memory.followed(&memory.aligned[0]), [0, 2]);
+        let mut looked = memory.aligned[0].clone();
+        looked.episode.segments.insert(0, tree("find", "empty"));
+        assert_eq!(memory.followed(&looked), [1, 3]);
         assert_eq!(memory.candidates(), [0]);
         // The retry came after the failure; a run whose next tree was the retry fits on.
         memory.run.push(tree("goal_near", "ok"));
