@@ -121,8 +121,9 @@ enum Mode {
     /// Any kept run's next reply where its trees so far ran the same steps as
     /// this run's and ended as they did, failures included.
     Programs,
-    /// As [`Mode::Programs`], and where no kept run serves the whole command,
-    /// the steps a kept run made for a clause serve that clause of this one.
+    /// As [`Mode::Programs`], without a kept run's trees in which a step
+    /// failed, and where no kept run serves the whole command, the steps a
+    /// kept run made for a clause serve that clause of this one.
     Clauses,
 }
 
@@ -444,10 +445,20 @@ impl TaskMemory {
         }
     }
 
-    /// Whether kept run `a`'s first trees ran the steps this run's did and,
-    /// where this run's have ended, ended as they did and heard the same
-    /// names, the command's spans put in (another person answering is another
-    /// run).
+    /// The trees of kept run `a` this run follows, in order: with
+    /// [`Mode::Clauses`] all but those in which a step failed (this run goes
+    /// on to what was done after the failure), else all.
+    fn followed(&self, a: &Aligned) -> Vec<usize> {
+        let failed = |s: &Segment| s.signature.iter().any(|step| step == "failed");
+        (0..a.episode.segments.len())
+            .filter(|&s| self.mode != Mode::Clauses || !failed(&a.episode.segments[s]))
+            .collect()
+    }
+
+    /// Whether the trees of kept run `a` this run follows ([`Self::followed`])
+    /// ran, as far as this run's go, the steps this run's did and, where this
+    /// run's have ended, ended as they did and heard the same names, the
+    /// command's spans put in (another person answering is another run).
     fn fits(&self, a: &Aligned) -> bool {
         let heard = |names: &[String], spans: &[(String, String)]| {
             let mut heard: Vec<String> = names
@@ -457,8 +468,10 @@ impl TaskMemory {
             heard.sort();
             heard
         };
-        a.episode.segments.len() >= self.run.len()
-            && a.episode.segments.iter().zip(&self.run).all(|(kept, now)| {
+        let followed = self.followed(a);
+        followed.len() >= self.run.len()
+            && followed.iter().zip(&self.run).all(|(&s, now)| {
+                let kept = &a.episode.segments[s];
                 kept.contracts == now.contracts
                     && (now.signature.is_empty()
                         || kept.signature == now.signature
@@ -469,7 +482,7 @@ impl TaskMemory {
     /// The kept runs that fit this one and have a tree after it; for
     /// [`Mode::Paths`] only the best, and only while no step failed.
     fn candidates(&self) -> Vec<usize> {
-        let goes_on = |a: &Aligned| a.episode.segments.len() > self.run.len() && self.fits(a);
+        let goes_on = |a: &Aligned| self.followed(a).len() > self.run.len() && self.fits(a);
         match self.mode {
             Mode::Paths => {
                 let clean = self
@@ -495,13 +508,14 @@ impl TaskMemory {
         let k = self.run.len();
         self.candidates().first().is_some_and(|&at| {
             let episode = &self.aligned[at].episode;
+            let followed = self.followed(&self.aligned[at]);
             // The kept run went on after a tree that ended well, as this one is asked to.
-            let well = episode.segments[k - 1]
+            let well = episode.segments[followed[k - 1]]
                 .signature
                 .iter()
                 .all(|step| step == "ok" || step == "empty");
-            let next = serde_json::from_str(&episode.segments[k].reply);
-            well && next.is_ok_and(|next| stale(episode, k, &next).is_empty())
+            let next = serde_json::from_str(&episode.segments[followed[k]].reply);
+            well && next.is_ok_and(|next| stale(episode, followed[k], &next).is_empty())
         })
     }
 
@@ -597,7 +611,7 @@ impl TaskMemory {
             let ended_here = self
                 .aligned
                 .iter()
-                .any(|a| a.episode.segments.len() == k && self.fits(a));
+                .any(|a| self.followed(a).len() == k && self.fits(a));
             let why = match self.mode {
                 _ if ended_here => "the kept run ended here",
                 Mode::Paths => "the kept run does not go on this way",
@@ -607,14 +621,19 @@ impl TaskMemory {
             return None;
         };
         let aligned = self.aligned[at].clone();
-        let kept = serde_json::from_str(&aligned.episode.segments[k].reply).unwrap_or_default();
-        let kept_trees = aligned.episode.segments.iter().zip(&self.run);
+        let followed = self.followed(&aligned);
+        let s = followed[k];
+        let kept = serde_json::from_str(&aligned.episode.segments[s].reply).unwrap_or_default();
+        let kept_trees = followed
+            .iter()
+            .map(|&f| &aligned.episode.segments[f])
+            .zip(&self.run);
         let ops = kept_trees
             .flat_map(|(kept, now)| kept.op_ids.iter().cloned().zip(now.op_ids.iter().cloned()))
             .collect();
         let source = Source {
             episode: &aligned.episode,
-            segment: k,
+            segment: s,
             reply: kept,
             spans: aligned.spans.clone(),
             whole: true,
@@ -623,8 +642,8 @@ impl TaskMemory {
         match self.instantiate(&source, state).await {
             Ok((reply, bound)) => {
                 log(json!({
-                    "what": "serve", "tree": k, "aligned": at, "spans": aligned.spans,
-                    "bound": bound, "steps": aligned.episode.segments[k].op_ids.len(),
+                    "what": "serve", "tree": k, "aligned": at, "kept_tree": s, "spans": aligned.spans,
+                    "bound": bound, "steps": aligned.episode.segments[s].op_ids.len(),
                 }));
                 self.serving = true;
                 self.serving_program = None;
@@ -3807,6 +3826,32 @@ mod tests {
         let take = programs(&kept).into_iter().find(|p| p.clause == 0).unwrap();
         assert_eq!(take.parts, [(0, vec![0, 1]), (2, vec![0, 1, 2])]);
         assert_eq!(take.shape, "Take: navigate find goal_near navigate pick");
+    }
+
+    #[test]
+    fn a_whole_kept_run_is_followed_past_its_failed_tree() {
+        let tree = |kind: &str, ended: &str| Segment {
+            reply: json!({"rtdl": {"op": "do", "cap": kind, "args": {}}}).to_string(),
+            contracts: vec![format!("x/{kind}")],
+            signature: vec![ended.into()],
+            ..Default::default()
+        };
+        let kept = vec![
+            tree("find", "ok"),
+            tree("pick", "failed"),
+            tree("goal_near", "ok"),
+        ];
+        let command = "Take a bowl from the dishwasher";
+        let mut memory = memory(command, command, kept);
+        memory.run.push(tree("find", "ok"));
+        assert_eq!(memory.followed(&memory.aligned[0]), [0, 1, 2]);
+        memory.mode = Mode::Clauses;
+        assert_eq!(memory.followed(&memory.aligned[0]), [0, 2]);
+        assert_eq!(memory.candidates(), [0]);
+        // The retry came after the failure; a run whose next tree was the retry fits on.
+        memory.run.push(tree("goal_near", "ok"));
+        assert!(memory.fits(&memory.aligned[0]));
+        assert!(memory.candidates().is_empty());
     }
 
     #[test]
