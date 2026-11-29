@@ -1415,8 +1415,8 @@ impl TaskMemory {
 /// Each kept run's steps for its clauses (and its return). Clauses whose steps
 /// share a top-level step make one block, with every clause between them; each
 /// run of clauses within a block has a program: their steps, tree by tree, cut
-/// out of the trees the planner wrote ([`clauses::slice`]), from after the last
-/// tree in which one of them failed (the planner tried again), every step
+/// out of the trees the planner wrote ([`clauses::slice`]), but for the trees
+/// in which one of them failed (the planner tried again), every step
 /// ended well (a find may have found nothing), each clause ended by a step of
 /// its own ([`Clause::ended_by`]), naming no step outside them but by an op_id
 /// of an earlier tree (bound to this run's step of that role when served).
@@ -1495,10 +1495,13 @@ fn program(
             .iter()
             .all(|&i| matches!(signature.get(i).map(String::as_str), Some("ok" | "empty")))
     };
-    if let Some(failed) = parts.iter().rposition(|part| !ended_well(part)) {
-        parts.drain(..=failed);
-        covers.drain(..=failed);
-    }
+    // Without the trees in which one of the steps failed (the planner tried
+    // again), keeping what went well before them (a find the retry used).
+    let (parts, covers): (Vec<_>, Vec<_>) = parts
+        .into_iter()
+        .zip(covers)
+        .filter(|(part, _)| ended_well(part))
+        .unzip();
     // Each clause's work was done by its own steps (not, say, a find that found
     // nothing before the planner took an object it knew of).
     let kept_steps = |o: &&clauses::Owned| {
@@ -3759,6 +3762,51 @@ mod tests {
         empty[0].segments[0].signature[1] = "empty".into();
         assert!(super::programs(&empty).iter().all(|p| p.clause > 0));
         assert_eq!(put.shape, "Put: goal_region navigate place");
+    }
+
+    #[test]
+    fn a_retried_take_keeps_the_find_before_the_failed_pick() {
+        let tree =
+            |children: Value| json!({"rtdl": {"op": "sequence", "children": children}}).to_string();
+        let segment = |children: Value, kinds: &[&str], ended: &str| Segment {
+            reply: tree(children),
+            contracts: kinds.iter().map(|k| format!("x/{k}")).collect(),
+            signature: vec![ended.into(); kinds.len()],
+            places: HashMap::from([("dishwasher".into(), (3.0, 3.0))]),
+            robot: Some((0.0, 0.0)),
+            ..Default::default()
+        };
+        let kept = [Episode {
+            command: "Grasp a bowl from the dishwasher and give it to me".into(),
+            segments: vec![
+                segment(
+                    json!([
+                        {"op": "do", "cap": "navigate", "args": {"goal": goal(3.0, 3.0)}},
+                        {"op": "do", "cap": "find", "args": {"label": "bowl", "region": "kitchen"}},
+                    ]),
+                    &["navigate", "find"],
+                    "ok",
+                ),
+                segment(
+                    json!([{"op": "do", "cap": "pick", "args": {"object": "bowl"}}]),
+                    &["pick"],
+                    "failed",
+                ),
+                segment(
+                    json!([
+                        {"op": "do", "cap": "goal_near", "args": {"object_id": "scene.object.1"}, "bind": "g"},
+                        {"op": "do", "cap": "navigate", "args": {"goal": {"var": "g", "path": ["goal"]}}},
+                        {"op": "do", "cap": "pick", "args": {"object": "bowl"}},
+                    ]),
+                    &["goal_near", "navigate", "pick"],
+                    "ok",
+                ),
+            ],
+            when: 0.0,
+        }];
+        let take = programs(&kept).into_iter().find(|p| p.clause == 0).unwrap();
+        assert_eq!(take.parts, [(0, vec![0, 1]), (2, vec![0, 1, 2])]);
+        assert_eq!(take.shape, "Take: navigate find goal_near navigate pick");
     }
 
     #[test]
