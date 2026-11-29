@@ -197,6 +197,10 @@ struct Failed {
     /// What the program does ([`Program::shape`]), which every program doing
     /// the same shares its record by.
     shape: String,
+    /// The places its clauses named where it failed ([`place_of`]), which
+    /// its record there is kept by too; empty for none.
+    #[serde(default)]
+    place: String,
     /// When, in Unix seconds.
     when: f64,
 }
@@ -222,6 +226,36 @@ impl Record {
     fn retired(self) -> bool {
         self.failed >= 2 && self.failed > self.kept
     }
+
+    /// How likely a program of this shape is to end well at a place where
+    /// `local` is its record: the counts there, with this record (the shape's
+    /// anywhere) weighing as much as two runs there.
+    fn score_at(self, local: Record) -> f64 {
+        (local.kept as f64 + 2.0 * self.score()) / ((local.kept + local.failed) as f64 + 2.0)
+    }
+}
+
+/// The key of a shape's record at a place.
+fn at_place(shape: &str, place: &str) -> String {
+    format!("{shape} @ {place}")
+}
+
+/// The places clauses `range` of `clauses` name, as `places` knows them
+/// ("dishwasher", "kitchen"), joined; empty where they name none.
+fn place_of(
+    clauses: &[Clause],
+    range: std::ops::RangeInclusive<usize>,
+    places: &HashMap<String, Point>,
+) -> String {
+    let mut named: Vec<&str> = range
+        .filter_map(|k| clauses.get(k))
+        .flat_map(|c| c.names().iter())
+        .filter(|name| places.contains_key(name.as_str()))
+        .map(String::as_str)
+        .collect();
+    named.sort();
+    named.dedup();
+    named.join(" + ")
 }
 
 /// A kept run that can serve this command, with the spans to put in.
@@ -271,6 +305,20 @@ struct Program {
     /// What it does: its clauses' kinds of action and its steps' kinds, in
     /// order. Programs of one shape share their [`Record`].
     shape: String,
+    /// The places its kept clauses named ([`place_of`]), where its kept run
+    /// counts to its shape's record too.
+    place: String,
+}
+
+/// The tree task memory will serve after the one just dispatched, where the
+/// clause after it has no program: the planner's reply for that clause can be
+/// asked for now, while both trees run ([`crate::speculation::Speculation::start`]).
+pub(crate) struct Foresight {
+    /// What the planner is told of that tree, to write its reply for after it.
+    pub(crate) note: String,
+    /// The op_ids its steps had in the kept run, in order, standing for those
+    /// they will get.
+    pub(crate) op_ids: Vec<String>,
 }
 
 /// A task's memory while its turn runs.
@@ -291,9 +339,10 @@ pub(crate) struct TaskMemory {
     run: Vec<Segment>,
     /// Every step's output this turn, by op_id.
     outputs: HashMap<String, String>,
-    /// The object picked this turn for a kept label (its id and label), so
-    /// that every tree takes the same one.
-    picks: HashMap<String, (String, String)>,
+    /// The label each object word of this command stands for this turn
+    /// ([`TaskMemory::label_for`]), with the picked object's id where the
+    /// decision model picked one, so that every tree takes the same.
+    labels_for: HashMap<String, (Option<String>, String)>,
     /// The kept runs' Scene object ids bound this turn to this run's (keyed by
     /// the kept run and the id), so that every tree binds them alike and no two
     /// of one kept run become one.
@@ -307,10 +356,12 @@ pub(crate) struct TaskMemory {
     /// For each clause whose best programs fared alike but do different steps,
     /// the shape the decision model chose, if it chose one; asked once a turn.
     chosen: HashMap<usize, Option<String>>,
-    /// The program whose part was served and not dispatched yet.
-    serving_program: Option<usize>,
-    /// This run's trees served by clause programs: the tree and the program.
-    served_programs: Vec<(usize, usize)>,
+    /// The program whose part was served and not dispatched yet, with the
+    /// places this command's clauses it serves name.
+    serving_program: Option<(usize, String)>,
+    /// This run's trees served by clause programs: the tree, the program and
+    /// the places its clauses here name.
+    served_programs: Vec<(usize, usize, String)>,
     /// Whether a reply was served and not dispatched yet.
     serving: bool,
     /// Whether the reply served last was a kept run's whole tree.
@@ -400,7 +451,7 @@ impl TaskMemory {
             aligned,
             run: Vec::new(),
             outputs: HashMap::new(),
-            picks: HashMap::new(),
+            labels_for: HashMap::new(),
             bound: HashMap::new(),
             kept: all,
             programs,
@@ -496,6 +547,83 @@ impl TaskMemory {
                 .filter(|&at| goes_on(&self.aligned[at]))
                 .collect(),
         }
+    }
+
+    /// Where the tree just dispatched is a clause program's and memory will
+    /// serve the next tree too (that program's next part, or the one program
+    /// for the next clause), but has no program for the clause after that:
+    /// that next tree, for the planner to write its reply for after it.
+    pub(crate) fn foresee(&self, state: &Value) -> Option<Foresight> {
+        let last = self.run.last()?;
+        if self.mode != Mode::Clauses || self.stopped.is_some() || !last.reused || self.served_whole
+        {
+            return None;
+        }
+        let clauses = clauses::split(&self.command);
+        let places = self.places_now(state);
+        let (p, part, at, spans) = match &self.in_clause {
+            Some((p, part, at, spans)) => (*p, *part, *at, spans.clone()),
+            None => {
+                let served = self.served_clauses.iter().chain(&self.serving_clauses);
+                let next = served.max()? + 1;
+                let open = |p: usize| {
+                    let program = &self.programs[p];
+                    !self.tried.contains(&p)
+                        && program.parts.len() == 1
+                        && !(next..=next + program.last - program.clause)
+                            .any(|k| self.served_clauses.contains(&k))
+                };
+                let (p, spans) = self
+                    .programs_for(&clauses, next, &places)
+                    .into_iter()
+                    .find(|(p, _)| open(*p))?;
+                (p, 0, next, spans)
+            }
+        };
+        let program = &self.programs[p];
+        if part + 1 != program.parts.len() {
+            return None; // memory serves the tree after it too
+        }
+        let after = at + program.last - program.clause + 1;
+        if after > clauses.len() || !self.programs_for(&clauses, after, &places).is_empty() {
+            return None;
+        }
+        let episode = &self.kept[program.episode];
+        let (segment, steps) = &program.parts[part];
+        let kept = &episode.segments[*segment];
+        let reply: Value = serde_json::from_str(&kept.reply).ok()?;
+        let mut tree = clauses::slice(&reply["rtdl"], steps)?;
+        put_in(&mut tree, &spans);
+        let op_ids: Vec<String> = steps
+            .iter()
+            .filter_map(|&i| kept.op_ids.get(i).cloned())
+            .collect();
+        if op_ids.len() != steps.len() {
+            return None;
+        }
+        let listed: Vec<String> = crate::speculation::do_nodes(&tree)
+            .iter()
+            .zip(&op_ids)
+            .map(|(node, op_id)| {
+                format!(
+                    "op_id={op_id}: {} {}",
+                    node["cap"].as_str().unwrap_or_default(),
+                    node["args"]
+                )
+            })
+            .collect();
+        let (first, last) = program.covers[part];
+        let text: Vec<&str> = (at + first - program.clause..=at + last - program.clause)
+            .map(|k| clauses.get(k).map_or("going back", |c| c.text.as_str()))
+            .collect();
+        let note = format!(
+            "Then task memory, not you, dispatches one more tree for \"{}\", with these steps:\n- {}\n\
+             Assume that tree also finishes successfully, and write your reply for what the command still \
+             needs after it; do not repeat its steps. Its op_ids above stand for those its steps will get.",
+            text.join(", then "),
+            listed.join("\n- ")
+        );
+        Some(Foresight { note, op_ids })
     }
 
     /// Whether memory may serve the round after the tree just dispatched if it
@@ -707,8 +835,8 @@ impl TaskMemory {
             .collect();
         let ending = clauses.get(at).map(Clause::ends_with);
         let mut tried = Vec::new();
-        let ranked = self.programs_for(&clauses, at);
-        for (p, spans) in self.choose(&clauses, at, ranked).await {
+        let ranked = self.programs_for(&clauses, at, &places);
+        for (p, spans) in self.choose(&clauses, at, ranked, &places).await {
             if !self.tried.insert(p) {
                 continue;
             }
@@ -746,6 +874,7 @@ impl TaskMemory {
         clauses: &[Clause],
         at: usize,
         ranked: Vec<(usize, Spans)>,
+        places: &HashMap<String, Point>,
     ) -> Vec<(usize, Spans)> {
         let open = |p: usize| {
             let program = &self.programs[p];
@@ -754,11 +883,10 @@ impl TaskMemory {
                     .any(|k| self.served_clauses.contains(&k))
         };
         let fared = |p: usize| {
-            let program = &self.programs[p];
-            let record = self.records.get(&program.shape).copied();
+            let len = self.programs[p].last - self.programs[p].clause;
             (
-                program.last - program.clause,
-                record.unwrap_or_default().score(),
+                len,
+                self.fared(p, &place_of(clauses, at..=at + len, places)).0,
             )
         };
         let mut open_ranked = ranked.iter().map(|(p, _)| *p).filter(|&p| open(p));
@@ -851,6 +979,7 @@ impl TaskMemory {
         let (first, last) = program.covers[part];
         let serves: Vec<usize> =
             (at + first - program.clause..=at + last - program.clause).collect();
+        let serves_all = at..=at + program.last - program.clause;
         match self.instantiate(&source, state).await {
             Ok((mut reply, bound)) => {
                 // What it says is this command's clauses, not the kept ones.
@@ -871,7 +1000,8 @@ impl TaskMemory {
                 if part + 1 < program.parts.len() {
                     self.in_clause = Some((p, part + 1, at, spans));
                 }
-                self.serving_program = Some(p);
+                let place = place_of(clauses, serves_all, &self.places_now(state));
+                self.serving_program = Some((p, place));
                 self.serving_clauses = serves;
                 self.serving = true;
                 self.served_whole = false;
@@ -970,31 +1100,55 @@ impl TaskMemory {
         (out, looked)
     }
 
+    /// How likely program `p` is to end well serving clauses that name
+    /// `place` here ([`Record::score_at`]), and whether its shape is retired
+    /// there (by its record there; by its record anywhere for clauses that
+    /// name no place), so that failing at one place does not retire it at others.
+    fn fared(&self, p: usize, place: &str) -> (f64, bool) {
+        let shape = &self.programs[p].shape;
+        let anywhere = self.records.get(shape).copied().unwrap_or_default();
+        let here = match place {
+            "" => Record::default(),
+            _ => self
+                .records
+                .get(&at_place(shape, place))
+                .copied()
+                .unwrap_or_default(),
+        };
+        let retired = match place {
+            "" => anywhere.retired(),
+            _ => here.retired(),
+        };
+        (anywhere.score_at(here), retired)
+    }
+
     /// The kept programs that may serve this command's clauses from `at` (the
     /// return for `clauses.len()`), with the spans to put in, best first: more
-    /// clauses, then the better [`Record`] of their shape, then fewer spans,
-    /// then newer; none of a retired shape. Each clause of a program aligns
+    /// clauses, then the better record of their shape where this command's
+    /// clauses name places as `places` knows them ([`TaskMemory::fared`]), then
+    /// fewer spans, then newer; none of a shape retired there. Each clause of a program aligns
     /// with this command's at the same place (its spans naming places, people or
     /// objects), and a program ending with the return ends this command too.
     /// The spans add those of the kept clauses before it that align with this
     /// command's, back from it ("it" is what an earlier clause found), but not
     /// against what the program's clauses keep or rename otherwise, nor two
     /// renamings of one word.
-    fn programs_for(&self, clauses: &[Clause], at: usize) -> Vec<(usize, Spans)> {
+    fn programs_for(
+        &self,
+        clauses: &[Clause],
+        at: usize,
+        places: &HashMap<String, Point>,
+    ) -> Vec<(usize, Spans)> {
         type Rank = (Reverse<usize>, Reverse<u64>, usize, usize);
         let mut out: Vec<(Rank, usize, Spans)> = Vec::new();
         for (p, program) in self.programs.iter().enumerate() {
-            let record = self
-                .records
-                .get(&program.shape)
-                .copied()
-                .unwrap_or_default();
-            if record.retired() {
+            let len = program.last - program.clause + 1;
+            let (score, retired) = self.fared(p, &place_of(clauses, at..=at + len - 1, places));
+            if retired {
                 continue;
             }
             let episode = &self.kept[program.episode];
             let kept = clauses::split(&episode.command);
-            let len = program.last - program.clause + 1;
             let ends_back = program.last == kept.len();
             if (program.clause == kept.len()) != (at == clauses.len())
                 || (ends_back && at + len - 1 != clauses.len())
@@ -1049,7 +1203,7 @@ impl TaskMemory {
             spans.sort();
             spans.dedup();
             let newer = usize::MAX - program.episode;
-            let score = Reverse((record.score() * 1e6) as u64);
+            let score = Reverse((score * 1e6) as u64);
             out.push(((Reverse(len), score, own.len(), newer), p, spans));
         }
         out.sort_by_key(|(rank, ..)| *rank);
@@ -1098,7 +1252,7 @@ impl TaskMemory {
             ));
         }
         let mut ids = place_ids(&places, &reply["rtdl"], &spans, &said, &mut bound)?;
-        let (objects, relabel) = self
+        let (objects, relabels) = self
             .objects(source, &spans, &places, state, &mut bound)
             .await?;
         ids.extend(objects);
@@ -1108,49 +1262,48 @@ impl TaskMemory {
             .filter_map(|node| node["bind"].as_str().map(String::from))
             .collect();
         rewrite(&mut reply["rtdl"], &ids, ops, &moves, &binds)?;
-        let picked = relabel.as_ref().map(|(_, now)| now.clone());
-        if let Some((chosen, now)) = relabel {
-            put_in(&mut reply, &[(chosen.clone(), now.clone())]);
-            bound.insert(chosen, json!(now));
+        let picked: Vec<String> = relabels.iter().map(|(_, now)| now.clone()).collect();
+        for (old, now) in relabels {
+            put_in(&mut reply, &[(old.clone(), now.clone())]);
+            bound.insert(old, json!(now));
         }
-        if !source.whole {
-            // A kept clause's object is this command's only where the command
-            // names it, the decision model picked it, this run found it, or the
-            // kept planner chose it for a kind of object this command names too.
-            let mut now = labels_listed(&state["objects"]);
-            for output in self.outputs.values() {
-                now.extend(labels_listed(
-                    &serde_json::from_str(output).unwrap_or_default(),
-                ));
-            }
-            // What this run's own steps found is what "it" may be.
-            let found: HashSet<String> = self
-                .outputs
-                .values()
-                .flat_map(|o| labels_listed(&serde_json::from_str(o).unwrap_or_default()))
-                .map(|(_, label)| norm_label(&label))
-                .collect();
-            // A label the kept planner chose for a kind of object this command names too.
-            let kinds: Vec<String> = clauses::split(&episode.command)
-                .iter()
-                .flat_map(|c| c.names().to_vec())
-                .filter(|name| !places.hold(name) && contains_word(&said, name))
-                .collect();
-            let chosen = |label: &str| {
-                !kinds.is_empty() && !contains_word(clauses::command_line(&episode.command), label)
-            };
-            let foreign = labels_named(&reply, &now).into_iter().find(|label| {
-                label != "person"
-                    && !contains_word(&said, label)
-                    && picked.as_ref() != Some(label)
-                    && !found.contains(label)
-                    && !chosen(label)
-            });
-            if let Some(label) = foreign {
-                return Err(format!(
-                    "acts on the {label}, which this command does not name"
-                ));
-            }
+        // A kept object is this command's only where the command names it,
+        // the decision model picked it, this run found it, or the kept
+        // planner chose it for a kind of object this command names too: a
+        // whole kept run's as much as a clause's.
+        let mut now = labels_listed(&state["objects"]);
+        for output in self.outputs.values() {
+            now.extend(labels_listed(
+                &serde_json::from_str(output).unwrap_or_default(),
+            ));
+        }
+        // What this run's own steps found is what "it" may be.
+        let found: HashSet<String> = self
+            .outputs
+            .values()
+            .flat_map(|o| labels_listed(&serde_json::from_str(o).unwrap_or_default()))
+            .map(|(_, label)| norm_label(&label))
+            .collect();
+        // A label the kept planner chose for a kind of object this command names too.
+        let kinds: Vec<String> = clauses::split(&episode.command)
+            .iter()
+            .flat_map(|c| c.names().to_vec())
+            .filter(|name| !places.hold(name) && contains_word(&said, name))
+            .collect();
+        let chosen = |label: &str| {
+            !kinds.is_empty() && !contains_word(clauses::command_line(&episode.command), label)
+        };
+        let foreign = labels_named(&reply, &now).into_iter().find(|label| {
+            label != "person"
+                && !contains_word(&said, label)
+                && !picked.contains(label)
+                && !found.contains(label)
+                && !chosen(label)
+        });
+        if let Some(label) = foreign {
+            return Err(format!(
+                "acts on the {label}, which this command does not name"
+            ));
         }
         // Only the updates the kept planner made to the task its tree served.
         let kept_task = &kept["rtdl_parent_task_id"];
@@ -1168,10 +1321,13 @@ impl TaskMemory {
     /// Each Scene object id tree `kept` names, bound to this run's object: one
     /// bound so earlier this turn as before; the kept object itself where it is
     /// still listed as what the command names (not a person, where the command
-    /// names another); else one of the label the spans give ([`bind_label`]),
-    /// or, for a label the kept planner chose for a kind of object the command
-    /// now names otherwise, the one the decision model picks, with that label
-    /// and the picked object's to put in. No two kept ids become one.
+    /// names another); else one of the label the spans give ([`bind_label`]).
+    /// A word the command puts in for an object stands for the label
+    /// [`TaskMemory::label_for`] gives: for a label the kept planner chose for
+    /// a kind of object the command now names otherwise, and for an object the
+    /// kept command named where this one names a kind ("food") that no object
+    /// is listed by. Also those labels to put in for what they stand for. No two
+    /// kept ids become one.
     async fn objects(
         &mut self,
         source: &Source<'_>,
@@ -1179,7 +1335,7 @@ impl TaskMemory {
         places: &Places<'_>,
         state: &Value,
         bound: &mut serde_json::Map<String, Value>,
-    ) -> Result<(HashMap<String, String>, Option<(String, String)>), String> {
+    ) -> Result<(HashMap<String, String>, Spans), String> {
         let (episode, kept) = (source.episode, &source.reply);
         let labels = &episode.segments[source.segment].labels;
         let listed = labels_listed(&state["objects"]);
@@ -1188,24 +1344,30 @@ impl TaskMemory {
             .values()
             .flat_map(|o| labels_listed(&serde_json::from_str(o).unwrap_or_default()))
             .collect();
-        // Kinds the command names otherwise that no label the kept run acted on holds.
+        // Objects the kept run acted on, by id or by name; not words it only looked for.
         let acted: HashSet<String> = episode
             .segments
             .iter()
             .flat_map(|s| {
-                labels_named(
-                    &serde_json::from_str(&s.reply).unwrap_or_default(),
-                    &s.labels,
-                )
+                let reply: Value = serde_json::from_str(&s.reply).unwrap_or_default();
+                let named = nodes(&reply["rtdl"]).into_iter().filter_map(|v| match v {
+                    Value::String(id) => s.labels.get(id).map(|l| norm_label(l)),
+                    Value::Object(fields) => fields
+                        .get("object")?
+                        .as_str()
+                        .filter(|l| !l.starts_with("scene.object."))
+                        .map(norm_label),
+                    _ => None,
+                });
+                named.collect::<Vec<_>>()
             })
             .collect();
+        let is_object = |word: &str| !places.hold(word) && !names_person(word);
+        let was_acted = |word: &str| acted.iter().any(|label| contains_word(label, word));
+        // Kinds the command names otherwise that no label the kept run acted on holds.
         let kinds: Vec<&(String, String)> = spans
             .iter()
-            .filter(|(old, _)| {
-                !places.hold(old)
-                    && !names_person(old)
-                    && !acted.iter().any(|label| contains_word(label, old))
-            })
+            .filter(|(old, _)| is_object(old) && !was_acted(old))
             .collect();
         let mut chosen: Vec<String> = labels_named(kept, labels)
             .into_iter()
@@ -1217,9 +1379,16 @@ impl TaskMemory {
             })
             .collect();
         chosen.sort();
-        let pick = match (chosen.as_slice(), kinds.as_slice()) {
-            ([], _) => None,
-            ([label], [(_, new)]) => Some((label.clone(), self.pick(label, new, state).await?)),
+        // What each kept label (or word put in) stands for now: an object and its label, or a label to search.
+        let mut stands: HashMap<String, (Option<String>, String)> = HashMap::new();
+        let mut relabels: Spans = Vec::new();
+        match (chosen.as_slice(), kinds.as_slice()) {
+            ([], _) => {}
+            ([label], [(_, new)]) => {
+                let (id, now) = self.label_for(new, state).await;
+                relabels.push((label.clone(), now.clone()));
+                stands.insert(label.clone(), (id, now));
+            }
             _ => {
                 let new: Vec<&str> = kinds.iter().map(|(_, new)| new.as_str()).collect();
                 return Err(format!(
@@ -1228,7 +1397,17 @@ impl TaskMemory {
                     new.join(", ")
                 ));
             }
-        };
+        }
+        for (old, new) in spans
+            .iter()
+            .filter(|(old, _)| is_object(old) && was_acted(old))
+        {
+            let (id, now) = self.label_for(new, state).await;
+            if now != norm_label(new) {
+                relabels.push((new.clone(), now.clone()));
+                stands.insert(norm_label(&replace_spans(old, spans)), (id, now));
+            }
+        }
         let person_changed = spans.iter().any(|(old, _)| names_person(old));
         // Ids are bound per kept run: two kept runs may know one object by two ids.
         let run_key = format!("{}|{}|", episode.when, episode.command);
@@ -1248,15 +1427,16 @@ impl TaskMemory {
                     );
                     let renamed = replace_spans(&label, spans);
                     let still = listed.get(&id).or(found_now.get(&id));
-                    let now = match &pick {
-                        Some((chosen, (picked, _))) if *chosen == label => picked.clone(),
-                        _ if renamed == label
+                    let now = match stands.get(&label).or(stands.get(&renamed)) {
+                        Some((Some(picked), _)) => picked.clone(),
+                        Some((None, now)) => bind_label(now, &found_now, &state["objects"])?,
+                        None if renamed == label
                             && !(label == "person" && person_changed)
                             && still.is_some_and(|l| norm_label(l) == label) =>
                         {
                             id.clone()
                         }
-                        _ => bind_label(&renamed, &found_now, &state["objects"])?,
+                        None => bind_label(&renamed, &found_now, &state["objects"])?,
                     };
                     let mine = self.bound.iter().filter(|(k, _)| k.starts_with(&run_key));
                     if let Some((other, _)) = mine.into_iter().find(|(_, n)| **n == now) {
@@ -1270,41 +1450,47 @@ impl TaskMemory {
             bound.insert(id.clone(), json!(now));
             ids.insert(id, now);
         }
-        Ok((ids, pick.map(|(chosen, (_, now))| (chosen, now))))
+        Ok((ids, relabels))
     }
 
-    /// The object of kind `new` the decision model picks for the kept label
-    /// `label`, with its label now; asked once a turn.
-    async fn pick(
-        &mut self,
-        label: &str,
-        new: &str,
-        state: &Value,
-    ) -> Result<(String, String), String> {
-        if let Some(picked) = self.picks.get(label) {
-            return Ok(picked.clone());
+    /// The label this run's steps use for object word `word`: the word itself
+    /// where Scene lists, or this run found, an object by it; else the label
+    /// of the object of that kind the decision model picks among those listed,
+    /// with its id; else the word, for a find to look for. Asked once a turn.
+    async fn label_for(&mut self, word: &str, state: &Value) -> (Option<String>, String) {
+        let word = norm_label(word);
+        if let Some(known) = self.labels_for.get(&word) {
+            return known.clone();
         }
-        let wanted = [new.to_string()];
-        let objects = &state["objects"];
-        let picks = crate::speculation::choose_objects(
-            "task-memory",
-            &self.command,
-            self.tau,
-            &wanted,
-            objects,
-        )
-        .await?;
-        let id = picks
-            .get(new)
-            .cloned()
-            .ok_or_else(|| format!("no {new} was picked"))?;
-        let now = labels_listed(objects)
-            .get(&id)
-            .map(|l| norm_label(l))
-            .ok_or_else(|| format!("{id} is not listed"))?;
-        self.picks
-            .insert(label.to_string(), (id.clone(), now.clone()));
-        Ok((id, now))
+        let mut listed = labels_listed(&state["objects"]);
+        for output in self.outputs.values() {
+            listed.extend(labels_listed(
+                &serde_json::from_str(output).unwrap_or_default(),
+            ));
+        }
+        let known = if listed.values().any(|label| norm_label(label) == word) {
+            (None, word.clone())
+        } else {
+            let wanted = [word.clone()];
+            let picks = crate::speculation::choose_objects(
+                "task-memory",
+                &self.command,
+                self.tau,
+                &wanted,
+                &state["objects"],
+            )
+            .await;
+            let picked = picks.as_ref().ok().and_then(|p| p.get(&word));
+            match picked.and_then(|id| Some((id.clone(), norm_label(listed.get(id)?)))) {
+                Some((id, label)) => (Some(id), label),
+                None => {
+                    log(json!({"what": "search", "word": word, "why": picks.err()}));
+                    (None, word.clone())
+                }
+            }
+        };
+        self.labels_for.insert(word, known.clone());
+        known
     }
 
     /// A tree went out from `reply`, under the state view `state`.
@@ -1323,8 +1509,8 @@ impl TaskMemory {
             .map(|(index, node)| (index as u32, node))
             .collect();
         let reused = std::mem::take(&mut self.serving);
-        if let Some(p) = self.serving_program.take().filter(|_| reused) {
-            self.served_programs.push((self.run.len(), p));
+        if let Some((p, place)) = self.serving_program.take().filter(|_| reused) {
+            self.served_programs.push((self.run.len(), p, place));
         }
         self.run.push(Segment {
             reply: reply.to_string(),
@@ -1407,9 +1593,10 @@ impl TaskMemory {
         let failed: Vec<Failed> = self
             .served_programs
             .iter()
-            .filter(|(t, _)| self.run[*t].signature.iter().any(|step| step == "failed"))
-            .map(|(_, p)| Failed {
+            .filter(|(t, ..)| self.run[*t].signature.iter().any(|step| step == "failed"))
+            .map(|(_, p, place)| Failed {
                 shape: self.programs[*p].shape.clone(),
+                place: place.clone(),
                 when,
             })
             .collect();
@@ -1559,25 +1746,39 @@ fn program(
                 .map(|&i| clauses::kind_of(&episode.segments[*s], i))
         })
         .collect();
+    let places: HashMap<String, Point> = episode
+        .segments
+        .iter()
+        .flat_map(|s| s.places.clone())
+        .collect();
     Some(Program {
         episode: e,
         clause: lo,
         last: hi,
+        place: place_of(clauses, lo..=hi, &places),
         shape: format!("{}: {}", actions.join(" "), kinds.join(" ")),
         parts,
         covers,
     })
 }
 
-/// How programs fared, by shape: the kept runs that made each, and the
-/// served ones that failed.
+/// How programs fared, by shape, anywhere and (keyed by [`at_place`]) at the
+/// places their clauses named: the kept runs that made each, and the served
+/// ones that failed.
 fn records(programs: &[Program], failed: &[Failed]) -> HashMap<String, Record> {
     let mut out: HashMap<String, Record> = HashMap::new();
     for program in programs {
         out.entry(program.shape.clone()).or_default().kept += 1;
+        if !program.place.is_empty() {
+            let here = at_place(&program.shape, &program.place);
+            out.entry(here).or_default().kept += 1;
+        }
     }
     for f in failed {
         out.entry(f.shape.clone()).or_default().failed += 1;
+        if !f.place.is_empty() {
+            out.entry(at_place(&f.shape, &f.place)).or_default().failed += 1;
+        }
     }
     out
 }
@@ -2650,7 +2851,7 @@ mod tests {
             }],
             run: Vec::new(),
             outputs: HashMap::new(),
-            picks: HashMap::new(),
+            labels_for: HashMap::new(),
             bound: HashMap::new(),
             kept: Vec::new(),
             programs: Vec::new(),
@@ -3003,9 +3204,10 @@ mod tests {
             vec![segment.clone()],
         );
         // The apple the decision model picked earlier this turn.
-        memory
-            .picks
-            .insert("coke".into(), ("scene.object.7".into(), "apple".into()));
+        memory.labels_for.insert(
+            "fruit".into(),
+            (Some("scene.object.7".into()), "apple".into()),
+        );
         let (reply, _) = bind(&mut memory, &state).await.unwrap();
         assert_eq!(at(&reply, 0)["object_id"], "scene.object.7");
         assert_eq!(at(&reply, 0)["object"], "apple");
@@ -3021,6 +3223,58 @@ mod tests {
         );
         let err = bind(&mut memory, &state).await.unwrap_err();
         assert!(err.contains("cannot tell"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_kind_the_command_names_stands_for_a_listed_object_or_is_looked_for() {
+        let reply = json!({"content": "", "rtdl": {"op": "sequence", "children": [
+            {"op": "do", "cap": "find", "args": {"label": "bowl", "region": "kitchen"}},
+            {"op": "do", "cap": "pick", "args": {"object": "bowl"}},
+        ]}});
+        let segment = Segment {
+            reply: reply.to_string(),
+            ..Default::default()
+        };
+        let state = json!({"objects": {"living room": [{"id": "scene.object.5", "label": "cornflakes"}]},
+            "places": []});
+        let mut memory = memory(
+            "Take a bowl from the dishwasher",
+            "Take a food from the dishwasher",
+            vec![segment.clone()],
+        );
+        // No object is listed as food: the one the decision model picked is looked for.
+        memory.labels_for.insert(
+            "food".into(),
+            (Some("scene.object.5".into()), "cornflakes".into()),
+        );
+        let (served, _) = bind(&mut memory, &state).await.unwrap();
+        assert_eq!(at(&served, 0)["label"], "cornflakes");
+        assert_eq!(at(&served, 1)["object"], "cornflakes");
+        // Without a pick (no decision model here), the word itself is looked for.
+        let mut memory = super::tests::memory(
+            "Take a bowl from the dishwasher",
+            "Take a food from the dishwasher",
+            vec![segment],
+        );
+        let (served, _) = bind(&mut memory, &state).await.unwrap();
+        assert_eq!(at(&served, 0)["label"], "food");
+        // The kept planner looked for "food" and took the cornflakes: the bowl now, looked for by name.
+        let chose = Segment {
+            reply: json!({"content": "", "rtdl": {"op": "sequence", "children": [
+                {"op": "do", "cap": "find", "args": {"label": "food", "region": "living room"}},
+                {"op": "do", "cap": "pick", "args": {"object": "cornflakes"}},
+            ]}})
+            .to_string(),
+            ..Default::default()
+        };
+        let mut memory = super::tests::memory(
+            "Get a food from the coffee table",
+            "Get a bowl from the coffee table",
+            vec![chose],
+        );
+        let (served, _) = bind(&mut memory, &state).await.unwrap();
+        assert_eq!(at(&served, 0)["label"], "bowl");
+        assert_eq!(at(&served, 1)["object"], "bowl");
     }
 
     #[test]
@@ -3406,6 +3660,7 @@ mod tests {
                 .map(String::from)
                 .into(),
                 signature: vec!["ok".into(); 6],
+                op_ids: (1..=6).map(|i| format!("ab12-{i}")).collect(),
                 labels: HashMap::from([("scene.object.1".into(), "cup".into())]),
                 places,
                 ..Default::default()
@@ -3445,6 +3700,10 @@ mod tests {
             ..Default::default()
         });
         memory.dispatched(&first_plan, &first.to_string(), &state);
+        // Memory serves the take next, and has nothing for the handing over after it.
+        let foresight = memory.foresee(&state).unwrap();
+        assert_eq!(foresight.op_ids, ["ab12-1", "ab12-2", "ab12-3"]);
+        assert!(foresight.note.contains("\"take it\""), "{}", foresight.note);
         let found = json!({"objects": [{"id": "scene.object.9", "label": "bowl"}]}).to_string();
         let mut results = succeeded("{}");
         results.extend(succeeded(&found).into_iter().map(|mut r| {
@@ -3697,6 +3956,7 @@ mod tests {
         // Failures of a run not kept are kept all the same, where the store may change.
         let failed = Failed {
             shape: "Take: pick".into(),
+            place: String::new(),
             when: 1.0,
         };
         assert!(!keep(&path, None, vec![failed.clone()]).unwrap());
@@ -3855,11 +4115,39 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_failed_at_one_place_ranks_lower_only_there() {
+        let command = "Find a bowl in the living room then take it and give it to me";
+        let mut memory = clause_memory(command);
+        let clauses = clauses::split(command);
+        let (p, _) = memory.programs_for(&clauses, 1, &HashMap::new())[0].clone();
+        let shape = memory.programs[p].shape.clone();
+        let failed = |n: usize| {
+            vec![
+                Failed {
+                    shape: shape.clone(),
+                    place: "dishwasher".into(),
+                    when: 0.0,
+                };
+                n
+            ]
+        };
+        memory.records = records(&memory.programs, &failed(1));
+        let (anywhere, _) = memory.fared(p, "");
+        let (there, retired) = memory.fared(p, "dishwasher");
+        let (elsewhere, _) = memory.fared(p, "cabinet");
+        assert!(there < elsewhere && !retired);
+        assert_eq!(anywhere, elsewhere);
+        memory.records = records(&memory.programs, &failed(2));
+        assert!(memory.fared(p, "dishwasher").1);
+        assert!(!memory.fared(p, "cabinet").1);
+    }
+
+    #[test]
     fn programs_that_keep_failing_rank_lower_then_are_not_served() {
         let command = "Find a bowl in the living room then take it and give it to me";
         let mut memory = clause_memory(command);
         let clauses = clauses::split(command);
-        let take = memory.programs_for(&clauses, 1);
+        let take = memory.programs_for(&clauses, 1, &HashMap::new());
         let (p, _) = take.first().unwrap();
         let shape = memory.programs[*p].shape.clone();
         assert_eq!(shape, "Take: goal_near navigate pick");
@@ -3867,6 +4155,7 @@ mod tests {
             vec![
                 Failed {
                     shape: shape.clone(),
+                    place: String::new(),
                     when: 0.0
                 };
                 n
@@ -3875,8 +4164,18 @@ mod tests {
         memory.records = records(&memory.programs, &failed(1));
         assert_eq!(memory.records[&shape], Record { kept: 1, failed: 1 });
         assert!(memory.records[&shape].score() < Record { kept: 1, failed: 0 }.score());
-        assert!(memory.programs_for(&clauses, 1).iter().any(|(q, _)| q == p));
+        assert!(
+            memory
+                .programs_for(&clauses, 1, &HashMap::new())
+                .iter()
+                .any(|(q, _)| q == p)
+        );
         memory.records = records(&memory.programs, &failed(2));
-        assert!(!memory.programs_for(&clauses, 1).iter().any(|(q, _)| q == p));
+        assert!(
+            !memory
+                .programs_for(&clauses, 1, &HashMap::new())
+                .iter()
+                .any(|(q, _)| q == p)
+        );
     }
 }

@@ -674,6 +674,16 @@ pub(crate) struct Speculation {
     /// For a speculation prepared ahead, what wakes its requests that wait
     /// until they are due once its tree is dispatched.
     go: Option<tokio::sync::watch::Sender<bool>>,
+    /// Where its success reply was asked for after the tree task memory
+    /// serves next ([`crate::task_memory::Foresight`]), the op_ids that tree's
+    /// steps had in the kept run, standing for those they will get; empty
+    /// otherwise. Such a reply is not settled for this tree but handed on
+    /// to that one ([`Speculation::follow_memory`]).
+    foresight: Vec<String>,
+    /// Whether it was handed on to the tree task memory serves, which it
+    /// meets whatever its calls ([`Speculation::adopt`]): memory checks its
+    /// own trees.
+    follows_memory: bool,
     /// What the tree's steps were expected to take, with margin scheduling.
     expected: Option<Duration>,
     /// When the tree was dispatched.
@@ -972,7 +982,8 @@ impl Speculation {
     /// all there is if the tree is expected to end before a prepared reply
     /// could answer sooner than the next round's request. With `memory_follows`,
     /// a kept run's next reply covers the tree's success and only its other
-    /// outcomes are asked for.
+    /// outcomes are asked for; with `foresight` as well, the success reply is
+    /// asked for after the tree memory serves next, which the note describes.
     #[allow(clippy::too_many_arguments)] // Each is a different part of the round it is started from.
     pub(crate) fn start(
         vlm: &VlmClient,
@@ -986,6 +997,7 @@ impl Speculation {
         ahead: Option<Self>,
         dispatched: Option<Instant>,
         memory_follows: bool,
+        foresight: Option<crate::task_memory::Foresight>,
     ) -> Option<Self> {
         // A streamed tree's first step went out before its reply ended.
         let dispatched = dispatched.unwrap_or_else(Instant::now);
@@ -1144,7 +1156,8 @@ impl Speculation {
                 .collect(),
         };
         outcomes.retain(|(outcome, _)| {
-            !prepared(outcome) && !(memory_follows && *outcome == Outcome::Succeeded)
+            !prepared(outcome)
+                && !(memory_follows && foresight.is_none() && *outcome == Outcome::Succeeded)
         });
         // A budget caps a task's prepared requests; the adaptive policy spends
         // past its best request only what the trees still expected leave over.
@@ -1239,14 +1252,21 @@ impl Speculation {
                     Outcome::Stopped => &relied,
                     _ => &listed,
                 };
-                messages.push(Message::user(&hypothesis(
-                    &tree, steps, &outcome, situations, false, long, *length,
-                )));
+                let mut asked =
+                    hypothesis(&tree, steps, &outcome, situations, false, long, *length);
+                let after_memory = foresight.as_ref().filter(|_| outcome == Outcome::Succeeded);
+                if let Some(foresight) = after_memory {
+                    asked.push_str("\n\n");
+                    asked.push_str(&foresight.note);
+                }
+                messages.push(Message::user(&asked));
                 // Failures are rare, so only the success path is prepared further
                 // along, unless a failure's or stop's reply may be too: one tree,
                 // asked as soon as that reply is written, since a failure or stop
-                // comes before the tree's expected end.
+                // comes before the tree's expected end. A reply for after memory's
+                // tree is the one tree prepared.
                 let (ahead, due) = match outcome {
+                    Outcome::Succeeded if after_memory.is_some() => (0, None),
                     Outcome::Succeeded => (lookahead.saturating_sub(1), due),
                     _ if branches_ahead => (1, None),
                     _ => (0, due),
@@ -1288,6 +1308,7 @@ impl Speculation {
                 "tau_success": tau_success,
                 "tau_done": tau_done,
                 "lookahead": lookahead,
+                "foresight": foresight.as_ref().map(|f| &f.op_ids),
                 "policy": format!("{policy:?}").to_lowercase(),
                 "lengths": outcomes
                     .iter()
@@ -1323,10 +1344,13 @@ impl Speculation {
             read_set,
             stop: None,
             go: None,
+            // A success reply for after memory's tree is not decided on with this one.
+            decide_early: context["decide_early"].as_bool().unwrap_or(true) && foresight.is_none(),
+            foresight: foresight.map(|f| f.op_ids).unwrap_or_default(),
+            follows_memory: false,
             expected,
             dispatched,
             short,
-            decide_early: context["decide_early"].as_bool().unwrap_or(true),
             early: None,
             succeeded: HashMap::new(),
             early_taken: false,
@@ -1408,6 +1432,8 @@ impl Speculation {
             short: false,
             // Deciding while the tree runs would overlap planning with it.
             decide_early: false,
+            foresight: Vec::new(),
+            follows_memory: false,
             early: None,
             succeeded: HashMap::new(),
             early_taken: false,
@@ -1416,6 +1442,48 @@ impl Speculation {
     }
 
     /// Whether a reply is held for the tree's success.
+    /// Whether its success reply was asked for after the tree task memory
+    /// serves next, so that it stands only if memory serves one.
+    pub(crate) fn foresees(&self) -> bool {
+        !self.foresight.is_empty()
+    }
+
+    /// Hand the success reply asked for after the tree task memory serves
+    /// next (`succeeded`, this tree's success branch, not settled) on to that
+    /// tree, which it meets when dispatched and is settled on once it ends.
+    pub(crate) fn follow_memory(mut self, succeeded: Branch) -> Option<Self> {
+        if self.foresight.is_empty() || succeeded.outcome != Outcome::Succeeded {
+            self.discard("task memory used");
+            return None;
+        }
+        for branch in std::mem::take(&mut self.branches) {
+            branch.reply.abort();
+        }
+        info!(
+            "[pilot/segue] {}",
+            json!({"event": "follow_memory", "plan_id": self.plan_id, "steps": self.foresight})
+        );
+        let ahead = std::mem::take(&mut self.foresight)
+            .into_iter()
+            .map(|op_id| (op_id, String::new()))
+            .collect();
+        Some(Self {
+            plan_id: String::new(),
+            branches: vec![succeeded],
+            ended: None,
+            report: Vec::new(),
+            ahead,
+            follows_memory: true,
+            expected: None,
+            stop: None,
+            early: None,
+            succeeded: HashMap::new(),
+            early_taken: false,
+            early_off: false,
+            ..self
+        })
+    }
+
     pub(crate) fn awaits_success(&self) -> bool {
         let mut outcomes = self.branches.iter().map(|branch| &branch.outcome);
         outcomes.any(|outcome| *outcome == Outcome::Succeeded)
@@ -1428,7 +1496,10 @@ impl Speculation {
         let met: Vec<(String, String)> = calls(plan)
             .map(|(node, call)| (node.op_id.clone(), called(call)))
             .collect();
-        if met.len() != self.ahead.len() || met.iter().zip(&self.ahead).any(|(a, b)| a.1 != b.1) {
+        let other = |(a, b): (&(String, String), &(String, String))| a.1 != b.1;
+        if met.len() != self.ahead.len()
+            || !self.follows_memory && met.iter().zip(&self.ahead).any(other)
+        {
             self.discard("not the tree prepared for");
             return None;
         }
@@ -1731,6 +1802,9 @@ impl Speculation {
     /// gathers its context. `steps` holds every step the turn has reported.
     fn settle(&mut self, steps: Vec<Value>) -> Result<Branch, &'static str> {
         let mut written = self.take_branch()?;
+        if !self.foresight.is_empty() && written.outcome == Outcome::Succeeded {
+            return Ok(written);
+        }
         let (outcome, objects) = (written.outcome.clone(), written.objects.clone());
         let plan_id = self.plan_id.clone();
         // A stop's situations, like a success's, are matched to text that names
@@ -1931,6 +2005,8 @@ impl Speculation {
             started: ahead.started,
             ahead: ahead.steps,
             go: Some(ahead.go),
+            foresight: Vec::new(),
+            follows_memory: false,
             expected: None,
             stop: None,
             early: None,
@@ -3567,6 +3643,8 @@ mod tests {
             dispatched: Instant::now(),
             short: false,
             decide_early: true,
+            foresight: Vec::new(),
+            follows_memory: false,
             early: None,
             succeeded: HashMap::new(),
             early_taken: false,
@@ -3631,6 +3709,46 @@ mod tests {
         // An `if` whose condition fails skips the step the answer assumed would succeed.
         assert!(!super::stands(&[2, 3], &ran(&[1, 2])));
         assert!(super::stands(&[2, 3], &ran(&[1, 2, 3])));
+    }
+
+    #[tokio::test]
+    async fn a_reply_for_after_memorys_tree_goes_on_to_that_tree_unsettled() {
+        use RtdlNodeStateEnum::Succeeded;
+        let mut spec = three_steps();
+        spec.foresight = vec!["kept-1".into(), "kept-2".into()];
+        let results: Vec<_> = (0..=3).map(|index| state(index, Succeeded)).collect();
+        spec.ended("p", &results, false, false);
+        assert!(spec.foresees());
+        // Not settled for this tree: it was written for after the next one.
+        let succeeded = spec.settle(Vec::new()).unwrap();
+        let follows = spec.follow_memory(succeeded).unwrap();
+        assert!(!follows.foresees() && follows.awaits_success());
+        // It meets a tree of as many steps, whatever they call; their op_ids stand in.
+        let mut two = three_steps().nodes;
+        two.truncate(3);
+        let plan = Plan {
+            plan_id: "m".into(),
+            nodes: two,
+            ..Default::default()
+        };
+        let met = follows.adopt(&plan, 1).unwrap();
+        assert_eq!(
+            met.renames,
+            [
+                ("kept-1".into(), "p-1".into()),
+                ("kept-2".into(), "p-2".into())
+            ]
+        );
+        let mut spec = three_steps();
+        spec.foresight = vec!["kept-1".into()];
+        spec.ended("p", &results, false, false);
+        let succeeded = spec.settle(Vec::new()).unwrap();
+        assert!(
+            spec.follow_memory(succeeded)
+                .unwrap()
+                .adopt(&plan, 1)
+                .is_none()
+        );
     }
 
     #[tokio::test]

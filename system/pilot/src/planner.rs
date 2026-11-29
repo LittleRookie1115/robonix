@@ -2184,6 +2184,37 @@ pub async fn run_turn(
         // Why a used reply's tree was cut short, for the planner to read after it.
         let mut cut_note = None;
         let mut request: Option<BoxFuture<Result<BoxStream<Result<VlmStreamItem>>>>> = None;
+        // A success reply asked for after the tree memory serves now goes on to
+        // that tree; it stands for nothing else.
+        let pending = match pending {
+            Some((spec, settled)) if memory_reply.is_some() && spec.foresees() => {
+                let report = spec.report().iter();
+                turn_steps.extend(
+                    report
+                        .filter(|step| step.get("stopped_by").is_none())
+                        .cloned(),
+                );
+                ahead = match settled {
+                    Ok(branch) => spec.follow_memory(branch),
+                    Err(reason) => {
+                        spec.discard(reason);
+                        None
+                    }
+                };
+                None
+            }
+            Some((spec, _)) if spec.foresees() => {
+                let report = spec.report().iter();
+                turn_steps.extend(
+                    report
+                        .filter(|step| step.get("stopped_by").is_none())
+                        .cloned(),
+                );
+                spec.discard("task memory did not serve the tree foreseen");
+                None
+            }
+            pending => pending,
+        };
         if let Some((spec, settled)) = pending {
             // Pilot's note of a stop is for this round's choice, not later ones.
             let report = spec
@@ -2819,6 +2850,11 @@ pub async fn run_turn(
                         targets: target_map.clone(),
                         graph: executor.graph.clone(),
                     };
+                    // Where memory serves the next tree but not the clause after
+                    // it, the reply for that clause is asked for now.
+                    let foresight = task_memory.as_ref().and_then(|m| m.foresee(&state));
+                    let memory_follows = foresight.is_some()
+                        || task_memory.as_ref().is_some_and(|m| m.expects_more());
                     Speculation::start(
                         vlm,
                         &graph,
@@ -2830,7 +2866,8 @@ pub async fn run_turn(
                         state["objects"].clone(),
                         adopted,
                         dispatched,
-                        task_memory.as_ref().is_some_and(|m| m.expects_more()),
+                        memory_follows,
+                        foresight,
                     )
                 }
             };
