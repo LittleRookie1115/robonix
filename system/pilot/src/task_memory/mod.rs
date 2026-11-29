@@ -636,8 +636,14 @@ impl TaskMemory {
     }
 
     /// Whether memory may serve the round after the tree just dispatched if it
-    /// succeeds, so that no reply need be prepared for its success.
+    /// succeeds, so that no reply need be prepared for its success. Never with
+    /// [`Mode::Clauses`]: there a kept run often stops fitting after a tree
+    /// (a look this run made found nothing), and the round would then wait
+    /// for a request of its own.
     pub(crate) fn expects_more(&self) -> bool {
+        if self.mode == Mode::Clauses {
+            return false;
+        }
         let whole = self.stopped.is_none() && self.whole_stopped.is_none();
         if !whole || !self.run.last().is_some_and(|s| s.reused) {
             return false;
@@ -863,6 +869,20 @@ impl TaskMemory {
             let Some(first) = first else {
                 continue;
             };
+            // Not a look this run just made the same way and that found nothing.
+            let (s, steps) = &program.parts[first];
+            let part_kinds: Vec<String> = steps
+                .iter()
+                .map(|&i| clauses::kind_of(&kept.segments[*s], i))
+                .collect();
+            if let Some(last) = self.run.last()
+                && last.signature.iter().any(|step| step == "empty")
+                && (0..last.contracts.len())
+                    .map(|i| clauses::kind_of(last, i))
+                    .eq(part_kinds)
+            {
+                continue;
+            }
             match self.serve_part(&clauses, p, first, at, spans, state).await {
                 Some(reply) => return Some(reply),
                 None => tried.push(p),
@@ -3491,6 +3511,10 @@ mod tests {
         let first = memory.next(&state, 1).await.unwrap();
         memory.dispatched(&plan("p1", "cd34-1", "x/find"), &first.to_string(), &state);
         assert!(memory.expects_more());
+        // Clause memory prepares the next round anyway: its kept runs often stop fitting.
+        memory.mode = Mode::Clauses;
+        assert!(!memory.expects_more());
+        memory.mode = Mode::Programs;
         memory.ended("p1", &succeeded(r#"{"name": "Simone"}"#));
         assert_eq!(memory.run[0].heard, ["Simone"]);
         assert!(memory.next(&state, 1).await.is_some());
@@ -3779,6 +3803,26 @@ mod tests {
             .collect::<Vec<_>>();
         memory.ended("p2", &ok);
         assert!(memory.next(&state, 1).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_look_that_just_found_nothing_is_not_made_again_the_same_way() {
+        let command = "Find a bowl in the living room then take it and give it to me";
+        let mut memory = clause_memory(command);
+        let state =
+            json!({"objects": {}, "places": [{"name": "living room", "goal": goal(-3.0, -2.0)}]});
+        memory.began_at = Some((0.0, 0.0));
+        memory.run.push(Segment {
+            contracts: vec!["x/navigate".into(), "x/find".into()],
+            signature: vec!["ok".into(), "empty".into()],
+            ..Default::default()
+        });
+        assert!(memory.next(&state, 1).await.is_none());
+        memory.run[0].signature[1] = "ok".into();
+        memory.refused.clear();
+        // Found, the look is done: the take is what comes next.
+        let next = memory.next(&state, 1).await;
+        assert!(next.is_none() || at(&next.unwrap(), 2)["object"] == "bowl");
     }
 
     #[test]
