@@ -14,7 +14,7 @@
 
 use super::{HOME_M, Point, SAME_GOAL_M, Segment, compared, contains_word, distance, nodes, norm};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Words that join clauses before an action.
 const JOINS: &[&str] = &["then", "and"];
@@ -137,7 +137,7 @@ impl Clause {
     /// Whether `step`, of this clause, is the one that ends its own work: of
     /// its own last kind, ended well, a find not of a person (unless it looks
     /// for one), a place on what it names.
-    fn ended_by(&self, step: &Step) -> bool {
+    pub(super) fn ended_by(&self, step: &Step) -> bool {
         let named = |text: &str| self.names.iter().any(|name| contains_word(text, name));
         step.ok
             && self.action.ends_with() == step.kind
@@ -313,26 +313,97 @@ pub(super) fn top_level(tree: &Value) -> Vec<&Value> {
     }
 }
 
-/// The kinds of the steps of top-level steps `children` of tree `segment` that act.
-pub(super) fn acting_kinds(segment: &Segment, children: &[usize]) -> Vec<String> {
-    let Ok(reply) = serde_json::from_str::<Value>(&segment.reply) else {
-        return Vec::new();
-    };
-    let mut at = 0;
-    let mut out = Vec::new();
-    for (c, child) in top_level(&reply["rtdl"]).into_iter().enumerate() {
-        for _ in crate::speculation::do_nodes(child) {
-            let kind = kind_of(segment, at);
-            at += 1;
-            if children.contains(&c) && ACTS.contains(&kind.as_str()) {
-                out.push(kind);
-            }
-        }
-    }
-    out
+/// The kinds of steps `steps` (numbered as in the tree) of tree `segment` that act.
+pub(super) fn acting_kinds(segment: &Segment, steps: &[usize]) -> Vec<String> {
+    steps
+        .iter()
+        .map(|&at| kind_of(segment, at))
+        .filter(|kind| ACTS.contains(&kind.as_str()))
+        .collect()
 }
 
-fn kind_of(segment: &Segment, at: usize) -> String {
+/// Tree `tree` cut down to its `do` steps numbered `keep` (as
+/// [`crate::speculation::do_nodes`] numbers them), for the steps of some
+/// clauses of a tree the planner wrote for more: a sequence or a parallel keeps
+/// its children that keep a step; an `if` whose condition reads what a left-out
+/// step bound (the clause before checked its own goal) gives way to what its
+/// `then` keeps. `None` where no step is kept, or where a loop, a fallback or
+/// an `else` would be cut, whose steps do not stand apart.
+pub(super) fn slice(tree: &Value, keep: &[usize]) -> Option<Value> {
+    let dos = crate::speculation::do_nodes(tree);
+    let left_out: HashSet<&str> = dos
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !keep.contains(at))
+        .filter_map(|(_, node)| node["bind"].as_str())
+        .collect();
+    let mut at = 0;
+    cut(tree, keep, &left_out, &mut at).ok().flatten()
+}
+
+fn cut(
+    node: &Value,
+    keep: &[usize],
+    left_out: &HashSet<&str>,
+    at: &mut usize,
+) -> Result<Option<Value>, ()> {
+    let n = crate::speculation::do_nodes(node).len();
+    let kept = (*at..*at + n).filter(|i| keep.contains(i)).count();
+    if kept == 0 || kept == n {
+        *at += n;
+        return Ok((kept > 0).then(|| node.clone()));
+    }
+    match node["op"].as_str() {
+        Some(op @ ("sequence" | "parallel")) => {
+            let mut children = Vec::new();
+            for child in node["children"].as_array().into_iter().flatten() {
+                match cut(child, keep, left_out, at)? {
+                    // A sequence an `if` gave way to joins its parent's.
+                    Some(c) if op == "sequence" && c["op"] == "sequence" => {
+                        children.extend(c["children"].as_array().into_iter().flatten().cloned());
+                    }
+                    Some(c) => children.push(c),
+                    None => {}
+                }
+            }
+            let mut out = node.clone();
+            out["children"] = Value::Array(children);
+            Ok(Some(out))
+        }
+        Some("if") => {
+            let then = node.get("then").map(|t| cut(t, keep, left_out, at));
+            let then = then.transpose()?.flatten();
+            let otherwise = node.get("else").map(|e| cut(e, keep, left_out, at));
+            if otherwise.transpose()?.flatten().is_some() {
+                return Err(());
+            }
+            let reads_left_out = nodes(&node["condition"]).into_iter().any(|v| {
+                v.as_object().is_some_and(|fields| {
+                    crate::expression::is_reference(fields)
+                        && fields
+                            .get("var")
+                            .and_then(Value::as_str)
+                            .is_some_and(|var| left_out.contains(var))
+                })
+            });
+            match (then, reads_left_out) {
+                (then, true) => Ok(then),
+                (Some(then), false) => {
+                    let mut out = node.clone();
+                    out["then"] = then;
+                    if let Some(fields) = out.as_object_mut() {
+                        fields.remove("else");
+                    }
+                    Ok(Some(out))
+                }
+                (None, false) => Err(()),
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+pub(super) fn kind_of(segment: &Segment, at: usize) -> String {
     let contract = segment
         .contracts
         .get(at)
@@ -746,5 +817,43 @@ mod tests {
         segments[1].signature = vec!["ok".into(); 3];
         let parts = attribute(&clauses, &segments, &places, Some((0.0, 0.0)));
         assert_eq!(parts[1], [Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn steps_of_some_clauses_are_cut_out_of_a_tree_written_for_more() {
+        let reachable =
+            |var: &str| json!({"op": "eq", "args": [{"var": var, "path": ["reachable"]}, true]});
+        let step =
+            |cap: &str, bind: &str| json!({"op": "do", "cap": cap, "args": {}, "bind": bind});
+        // Taking, placing and going back, one inside the other.
+        let tree = json!({"op": "sequence", "children": [
+            step("goal_near", "fruit"),
+            {"op": "if", "condition": reachable("fruit"), "then": {"op": "sequence", "children": [
+                step("navigate", ""), step("pick", ""), step("goal_region", "stand"),
+                {"op": "if", "condition": reachable("stand"), "then": {"op": "sequence", "children": [
+                    step("navigate", ""), step("place", ""),
+                ]}},
+            ]}},
+        ]});
+        // The place: its own goal and check, not the object's.
+        let place = slice(&tree, &[3, 4, 5]).unwrap();
+        let caps = |tree: &Value| {
+            crate::speculation::do_nodes(tree)
+                .iter()
+                .map(|n| n["cap"].as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(caps(&place), ["goal_region", "navigate", "place"]);
+        assert_eq!(place["children"][1]["condition"], reachable("stand"));
+        assert_eq!(place["children"].as_array().unwrap().len(), 2);
+        // The take keeps the object's check.
+        let take = slice(&tree, &[0, 1, 2]).unwrap();
+        assert_eq!(caps(&take), ["goal_near", "navigate", "pick"]);
+        assert_eq!(take["children"][1]["condition"], reachable("fruit"));
+        assert!(slice(&tree, &[]).is_none());
+        // A fallback's alternatives do not stand apart.
+        let fallback = json!({"op": "fallback", "children": [step("pick", ""), step("place", "")]});
+        assert!(slice(&fallback, &[0]).is_none());
+        assert_eq!(slice(&fallback, &[0, 1]).unwrap(), fallback);
     }
 }

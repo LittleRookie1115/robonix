@@ -14,6 +14,7 @@ use crate::watch::position;
 use robonix_scribe::{info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -101,6 +102,12 @@ const NUMBERS: &[&str] = &[
 /// spans are not put into.
 const STRUCTURE: &[&str] = &["op", "cap", "bind", "var", "op_id"];
 
+/// What the decision model is asked where programs for a clause fared alike
+/// but do different steps.
+const CHOOSE_PROGRAM: &str = "A robot is to carry out one clause of a command (\"clause\") with steps it \
+ran for such a clause before. Each option lists such steps, in order, by their kind. Which option is the \
+most likely to carry the clause out?";
+
 /// Serialises saving across a process's turns, each of which reads the store,
 /// adds its run and writes it back.
 static SAVING: Mutex<()> = Mutex::new(());
@@ -177,6 +184,43 @@ struct Episode {
 struct Store {
     /// Oldest first.
     episodes: Vec<Episode>,
+    /// Clause programs served whose steps failed, oldest first, kept or not
+    /// ([`Mode::Clauses`]): a program that keeps failing is no longer served.
+    #[serde(default)]
+    failed: Vec<Failed>,
+}
+
+/// A served clause program whose steps failed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Failed {
+    /// What the program does ([`Program::shape`]), which every program doing
+    /// the same shares its record by.
+    shape: String,
+    /// When, in Unix seconds.
+    when: f64,
+}
+
+/// How programs of one shape fared: kept runs that made one, and served ones that failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Record {
+    /// Kept runs whose steps for the clauses make a program of this shape (each ended well).
+    kept: u32,
+    /// Served programs of this shape whose steps failed.
+    failed: u32,
+}
+
+impl Record {
+    /// How likely a program of this shape is to end well, the kept runs and
+    /// failures counted with one of each added.
+    fn score(self) -> f64 {
+        (self.kept as f64 + 1.0) / ((self.kept + self.failed) as f64 + 2.0)
+    }
+
+    /// Whether programs of this shape are no longer served: they failed at
+    /// least twice and more often than kept runs made them.
+    fn retired(self) -> bool {
+        self.failed >= 2 && self.failed > self.kept
+    }
 }
 
 /// A kept run that can serve this command, with the spans to put in.
@@ -204,9 +248,8 @@ struct Source<'a> {
     ops: HashMap<String, String>,
 }
 
-/// A kept run's steps for a run of clauses of its command (most often one;
-/// more where the planner wrote them into one top-level step), which can
-/// serve those clauses of another command.
+/// A kept run's steps for a run of clauses of its command (one, or several the
+/// planner wrote together), which can serve those clauses of another command.
 #[derive(Clone, Debug)]
 struct Program {
     /// The kept run, an index into `TaskMemory::kept`.
@@ -215,10 +258,18 @@ struct Program {
     clause: usize,
     /// Its last clause; the number of the kept command's clauses for its return.
     last: usize,
-    /// Its steps, tree by tree: each tree's index in the run and the top-level
-    /// steps of it that served the clause. Each part is served as a tree of its
-    /// own, the next only if the last ended as it did in the kept run.
+    /// Its steps, tree by tree: each tree's index in the run and the steps of
+    /// it (numbered as in the tree) that served the clauses. Each part is
+    /// served as a tree of its own ([`clauses::slice`]), the next only if the
+    /// last ended as it did in the kept run.
     parts: Vec<(usize, Vec<usize>)>,
+    /// For each part, the first and last kept clause its steps served: a
+    /// clause counts as served once the part doing it is, so that what a
+    /// program stopped before is left to other programs.
+    covers: Vec<(usize, usize)>,
+    /// What it does: its clauses' kinds of action and its steps' kinds, in
+    /// order. Programs of one shape share their [`Record`].
+    shape: String,
 }
 
 /// A task's memory while its turn runs.
@@ -250,6 +301,15 @@ pub(crate) struct TaskMemory {
     kept: Vec<Episode>,
     /// The kept runs' steps for their clauses, which can serve clauses of this command.
     programs: Vec<Program>,
+    /// How programs fared, by shape.
+    records: HashMap<String, Record>,
+    /// For each clause whose best programs fared alike but do different steps,
+    /// the shape the decision model chose, if it chose one; asked once a turn.
+    chosen: HashMap<usize, Option<String>>,
+    /// The program whose part was served and not dispatched yet.
+    serving_program: Option<usize>,
+    /// This run's trees served by clause programs: the tree and the program.
+    served_programs: Vec<(usize, usize)>,
     /// Whether a reply was served and not dispatched yet.
     serving: bool,
     /// Whether the reply served last was a kept run's whole tree.
@@ -304,6 +364,7 @@ impl TaskMemory {
             Vec::new()
         };
         let programs = programs(&all);
+        let records = records(&programs, &store.failed);
         let mut aligned: Vec<(usize, Aligned)> = store
             .episodes
             .into_iter()
@@ -313,13 +374,15 @@ impl TaskMemory {
                 handled(&episode, &spans).then_some((at, Aligned { episode, spans }))
             })
             .collect();
-        aligned.sort_by_key(|(at, a)| (a.spans.len(), std::cmp::Reverse(*at)));
+        aligned.sort_by_key(|(at, a)| (a.spans.len(), Reverse(*at)));
         let aligned: Vec<Aligned> = aligned.into_iter().map(|(_, a)| a).collect();
         log(json!({
             "what": "lookup", "mode": mode.label(), "kept": kept,
             "aligned": aligned.iter().map(|a| json!({"spans": a.spans, "segments": a.episode.segments.len()}))
                 .collect::<Vec<_>>(),
             "clause_programs": programs.len(),
+            "failed": store.failed.len(),
+            "retired": records.iter().filter(|(_, r)| r.retired()).map(|(shape, _)| shape).collect::<Vec<_>>(),
         }));
         Some(Self {
             mode,
@@ -340,6 +403,10 @@ impl TaskMemory {
             bound: HashMap::new(),
             kept: all,
             programs,
+            records,
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: Vec::new(),
             serving: false,
             served_whole: false,
             stopped: None,
@@ -464,6 +531,7 @@ impl TaskMemory {
                 self.serving_clauses.clear();
                 self.in_clause = None;
                 self.serving = false;
+                self.serving_program = None;
                 if self.served_whole {
                     self.stop_whole(why);
                 } else {
@@ -559,6 +627,7 @@ impl TaskMemory {
                     "bound": bound, "steps": aligned.episode.segments[k].op_ids.len(),
                 }));
                 self.serving = true;
+                self.serving_program = None;
                 self.served_whole = true;
                 Some(reply)
             }
@@ -619,7 +688,8 @@ impl TaskMemory {
             .collect();
         let ending = clauses.get(at).map(Clause::ends_with);
         let mut tried = Vec::new();
-        for (p, spans) in self.programs_for(&clauses, at) {
+        let ranked = self.programs_for(&clauses, at);
+        for (p, spans) in self.choose(&clauses, at, ranked).await {
             if !self.tried.insert(p) {
                 continue;
             }
@@ -648,6 +718,82 @@ impl TaskMemory {
         None
     }
 
+    /// `ranked` (programs for clause `at`, best first) with, where the best
+    /// ones not served yet are as long and fared alike but do different steps,
+    /// those of the shape the decision model chooses first (asked once a turn);
+    /// as it was where it chooses none.
+    async fn choose(
+        &mut self,
+        clauses: &[Clause],
+        at: usize,
+        ranked: Vec<(usize, Spans)>,
+    ) -> Vec<(usize, Spans)> {
+        let open = |p: usize| {
+            let program = &self.programs[p];
+            !self.tried.contains(&p)
+                && !(at..=at + program.last - program.clause)
+                    .any(|k| self.served_clauses.contains(&k))
+        };
+        let fared = |p: usize| {
+            let program = &self.programs[p];
+            let record = self.records.get(&program.shape).copied();
+            (
+                program.last - program.clause,
+                record.unwrap_or_default().score(),
+            )
+        };
+        let mut open_ranked = ranked.iter().map(|(p, _)| *p).filter(|&p| open(p));
+        let Some(best) = open_ranked.next() else {
+            return ranked;
+        };
+        let mut shapes = vec![self.programs[best].shape.clone()];
+        for p in open_ranked.take_while(|&p| fared(p) == fared(best)) {
+            if !shapes.contains(&self.programs[p].shape) {
+                shapes.push(self.programs[p].shape.clone());
+            }
+        }
+        if shapes.len() < 2 {
+            return ranked;
+        }
+        if !self.chosen.contains_key(&at) {
+            let steps = |shape: &str| {
+                shape
+                    .split_once(": ")
+                    .map_or(shape, |(_, kinds)| kinds)
+                    .to_string()
+            };
+            let criteria: serde_json::Map<String, Value> = shapes
+                .iter()
+                .enumerate()
+                .map(|(k, shape)| (k.to_string(), json!(steps(shape))))
+                .collect();
+            let clause = clauses.get(at).map_or("going back", |c| c.text.as_str());
+            let state = json!({"command": clauses::command_line(&self.command), "clause": clause});
+            let question =
+                json!({"type": "choice", "instructions": CHOOSE_PROGRAM, "criteria": criteria});
+            let tau = self.tau;
+            let answer = crate::speculation::decide("task-memory", state, question, |_| tau).await;
+            let pick = answer
+                .as_ref()
+                .ok()
+                .and_then(|key| key.parse::<usize>().ok())
+                .and_then(|k| shapes.get(k).cloned());
+            log(
+                json!({"what": "choose", "tree": self.run.len(), "clause": at, "shapes": shapes,
+                "chosen": pick, "why": answer.err()}),
+            );
+            self.chosen.insert(at, pick);
+        }
+        let Some(Some(shape)) = self.chosen.get(&at).cloned() else {
+            return ranked;
+        };
+        let (mut first, rest): (Vec<_>, Vec<_>) = ranked
+            .into_iter()
+            .partition(|(p, _)| self.programs[*p].shape == shape);
+        first.extend(rest);
+        first
+    }
+
     /// Part `part` of program `p`, serving this command's clauses from `at`,
     /// bound to this run as a tree, if it can serve.
     async fn serve_part(
@@ -663,13 +809,11 @@ impl TaskMemory {
         let episode = self.kept[program.episode].clone();
         let (segment, steps) = &program.parts[part];
         let kept: Value = serde_json::from_str(&episode.segments[*segment].reply).ok()?;
-        let top = clauses::top_level(&kept["rtdl"]);
-        let children: Vec<Value> = steps.iter().map(|&c| top[c].clone()).collect();
-        let reply = json!({
-            "content": "",
-            "rtdl": {"op": "sequence", "children": children},
-            "task_updates": [],
-        });
+        let mut tree = clauses::slice(&kept["rtdl"], steps)?;
+        if tree["op"] != "sequence" {
+            tree = json!({"op": "sequence", "children": [tree]});
+        }
+        let reply = json!({"content": "", "rtdl": tree, "task_updates": []});
         let (ops, looked) = self.steps_by_role(&program, at, &reply["rtdl"], clauses, state);
         let mut spans = spans;
         for span in looked {
@@ -685,7 +829,9 @@ impl TaskMemory {
             whole: false,
             ops,
         };
-        let serves: Vec<usize> = (at..=at + program.last - program.clause).collect();
+        let (first, last) = program.covers[part];
+        let serves: Vec<usize> =
+            (at + first - program.clause..=at + last - program.clause).collect();
         match self.instantiate(&source, state).await {
             Ok((mut reply, bound)) => {
                 // What it says is this command's clauses, not the kept ones.
@@ -706,6 +852,7 @@ impl TaskMemory {
                 if part + 1 < program.parts.len() {
                     self.in_clause = Some((p, part + 1, at, spans));
                 }
+                self.serving_program = Some(p);
                 self.serving_clauses = serves;
                 self.serving = true;
                 self.served_whole = false;
@@ -806,7 +953,8 @@ impl TaskMemory {
 
     /// The kept programs that may serve this command's clauses from `at` (the
     /// return for `clauses.len()`), with the spans to put in, best first: more
-    /// clauses, then fewer spans, then newer. Each clause of a program aligns
+    /// clauses, then the better [`Record`] of their shape, then fewer spans,
+    /// then newer; none of a retired shape. Each clause of a program aligns
     /// with this command's at the same place (its spans naming places, people or
     /// objects), and a program ending with the return ends this command too.
     /// The spans add those of the kept clauses before it that align with this
@@ -814,8 +962,17 @@ impl TaskMemory {
     /// against what the program's clauses keep or rename otherwise, nor two
     /// renamings of one word.
     fn programs_for(&self, clauses: &[Clause], at: usize) -> Vec<(usize, Spans)> {
-        let mut out: Vec<(std::cmp::Reverse<usize>, usize, usize, usize, Spans)> = Vec::new();
+        type Rank = (Reverse<usize>, Reverse<u64>, usize, usize);
+        let mut out: Vec<(Rank, usize, Spans)> = Vec::new();
         for (p, program) in self.programs.iter().enumerate() {
+            let record = self
+                .records
+                .get(&program.shape)
+                .copied()
+                .unwrap_or_default();
+            if record.retired() {
+                continue;
+            }
             let episode = &self.kept[program.episode];
             let kept = clauses::split(&episode.command);
             let len = program.last - program.clause + 1;
@@ -873,10 +1030,11 @@ impl TaskMemory {
             spans.sort();
             spans.dedup();
             let newer = usize::MAX - program.episode;
-            out.push((std::cmp::Reverse(len), own.len(), newer, p, spans));
+            let score = Reverse((record.score() * 1e6) as u64);
+            out.push(((Reverse(len), score, own.len(), newer), p, spans));
         }
-        out.sort_by_key(|(len, n, newer, ..)| (*len, *n, *newer));
-        out.into_iter().map(|(.., p, s)| (p, s)).collect()
+        out.sort_by_key(|(rank, ..)| *rank);
+        out.into_iter().map(|(_, p, s)| (p, s)).collect()
     }
 
     /// `source`'s tree for this run, with the bindings made, for the record; or
@@ -1146,6 +1304,9 @@ impl TaskMemory {
             .map(|(index, node)| (index as u32, node))
             .collect();
         let reused = std::mem::take(&mut self.serving);
+        if let Some(p) = self.serving_program.take().filter(|_| reused) {
+            self.served_programs.push((self.run.len(), p));
+        }
         self.run.push(Segment {
             reply: reply.to_string(),
             op_ids: dos.iter().map(|(_, n)| n.op_id.clone()).collect(),
@@ -1220,35 +1381,45 @@ impl TaskMemory {
             && !steered;
         let complete = self.run.iter().all(|s| !s.signature.is_empty());
         let (trees, reused) = (self.run.len(), self.run.iter().filter(|s| s.reused).count());
-        let kept = if done && complete {
-            let when = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0.0, |since| since.as_secs_f64());
-            let episode = Episode {
-                command: self.command,
-                segments: self.run,
+        let when = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        // Served programs whose steps failed, whether or not the run is kept.
+        let failed: Vec<Failed> = self
+            .served_programs
+            .iter()
+            .filter(|(t, _)| self.run[*t].signature.iter().any(|step| step == "failed"))
+            .map(|(_, p)| Failed {
+                shape: self.programs[*p].shape.clone(),
                 when,
-            };
-            keep(&path(self.mode), episode).unwrap_or_else(|why| {
-                warn!("[pilot/segue] task memory not saved: {why}");
-                false
             })
-        } else {
+            .collect();
+        let shapes: Vec<&str> = failed.iter().map(|f| f.shape.as_str()).collect();
+        let shapes = json!(shapes);
+        let episode = (done && complete).then_some(Episode {
+            command: self.command,
+            segments: self.run,
+            when,
+        });
+        let kept = keep(&path(self.mode), episode, failed).unwrap_or_else(|why| {
+            warn!("[pilot/segue] task memory not saved: {why}");
             false
-        };
+        });
         log(json!({
             "what": "finish", "done": done, "complete": complete, "kept": kept, "trees": trees,
-            "reused": reused, "stopped": self.stopped,
+            "reused": reused, "stopped": self.stopped, "failed": shapes,
         }));
     }
 }
 
-/// Each kept run's steps for its clauses (and its return), in blocks: clauses
-/// whose steps share a top-level step make one block, with every clause between
-/// them. A block's program is its top-level steps, tree by tree, every step of
-/// them ended well (a find may have found nothing), naming no step outside them
-/// but by an op_id of an earlier tree (bound to this run's step of that role
-/// when served).
+/// Each kept run's steps for its clauses (and its return). Clauses whose steps
+/// share a top-level step make one block, with every clause between them; each
+/// run of clauses within a block has a program: their steps, tree by tree, cut
+/// out of the trees the planner wrote ([`clauses::slice`]), from after the last
+/// tree in which one of them failed (the planner tried again), every step
+/// ended well (a find may have found nothing), each clause ended by a step of
+/// its own ([`Clause::ended_by`]), naming no step outside them but by an op_id
+/// of an earlier tree (bound to this run's step of that role when served).
 fn programs(episodes: &[Episode]) -> Vec<Program> {
     let mut out = Vec::new();
     for (e, episode) in episodes.iter().enumerate() {
@@ -1262,7 +1433,6 @@ fn programs(episodes: &[Episode]) -> Vec<Program> {
             .robot
             .or_else(|| places.get("instruction point").copied());
         let owned = clauses::owners(&clauses, &episode.segments, &places, start);
-        // The clauses each top-level step's steps served, merged into blocks.
         let mut block: Vec<usize> = (0..=clauses.len()).collect();
         for o in &owned {
             let mine = owned
@@ -1284,89 +1454,142 @@ fn programs(episodes: &[Episode]) -> Vec<Program> {
                 .take_while(|&k| block[k] == first)
                 .last()
                 .unwrap_or(first);
-            let mut at: Vec<(usize, usize)> = owned
-                .iter()
-                .filter(|o| (first..=last).contains(&o.clause))
-                .map(|o| (o.segment, o.child))
-                .collect();
-            at.dedup();
-            let mut parts: Vec<(usize, Vec<usize>)> = Vec::new();
-            for (s, c) in at {
-                match parts.last_mut() {
-                    Some((seg, steps)) if *seg == s => steps.push(c),
-                    _ => parts.push((s, vec![c])),
+            for lo in first..=last {
+                for hi in lo..=last {
+                    if let Some(program) = program(e, episode, &clauses, &owned, lo, hi) {
+                        out.push(program);
+                    }
                 }
             }
-            if !parts.is_empty()
-                && parts
-                    .iter()
-                    .all(|(s, steps)| serves_alone(&episode.segments[*s], steps))
-            {
-                out.push(Program {
-                    episode: e,
-                    clause: first,
-                    last,
-                    parts,
-                });
+        }
+    }
+    out
+}
+
+/// Kept run `episode`'s program for its clauses `lo..=hi`, if they have one.
+fn program(
+    e: usize,
+    episode: &Episode,
+    clauses: &[Clause],
+    owned: &[clauses::Owned],
+    lo: usize,
+    hi: usize,
+) -> Option<Program> {
+    let mut parts: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut covers: Vec<(usize, usize)> = Vec::new();
+    for o in owned.iter().filter(|o| (lo..=hi).contains(&o.clause)) {
+        match (parts.last_mut(), covers.last_mut()) {
+            (Some((s, steps)), Some((first, last))) if *s == o.segment => {
+                steps.push(o.index);
+                (*first, *last) = ((*first).min(o.clause), (*last).max(o.clause));
+            }
+            _ => {
+                parts.push((o.segment, vec![o.index]));
+                covers.push((o.clause, o.clause));
             }
         }
     }
-    out
+    let ended_well = |(s, steps): &(usize, Vec<usize>)| {
+        let signature = &episode.segments[*s].signature;
+        steps
+            .iter()
+            .all(|&i| matches!(signature.get(i).map(String::as_str), Some("ok" | "empty")))
+    };
+    if let Some(failed) = parts.iter().rposition(|part| !ended_well(part)) {
+        parts.drain(..=failed);
+        covers.drain(..=failed);
+    }
+    // Each clause's work was done by its own steps (not, say, a find that found
+    // nothing before the planner took an object it knew of).
+    let kept_steps = |o: &&clauses::Owned| {
+        parts
+            .iter()
+            .any(|(s, steps)| *s == o.segment && steps.contains(&o.index))
+    };
+    let ended = |k: usize| {
+        owned
+            .iter()
+            .filter(kept_steps)
+            .any(|o| o.clause == k && clauses[k].ended_by(&o.step))
+    };
+    if !(lo..=hi).filter(|&k| k < clauses.len()).all(ended) {
+        return None;
+    }
+    if parts.is_empty()
+        || !parts
+            .iter()
+            .all(|(s, steps)| serves_alone(&episode.segments[*s], steps))
+    {
+        return None;
+    }
+    let actions: Vec<String> = (lo..=hi)
+        .map(|k| {
+            clauses
+                .get(k)
+                .map_or("back".into(), |c| format!("{:?}", c.action))
+        })
+        .collect();
+    let kinds: Vec<String> = parts
+        .iter()
+        .flat_map(|(s, steps)| {
+            steps
+                .iter()
+                .map(|&i| clauses::kind_of(&episode.segments[*s], i))
+        })
+        .collect();
+    Some(Program {
+        episode: e,
+        clause: lo,
+        last: hi,
+        shape: format!("{}: {}", actions.join(" "), kinds.join(" ")),
+        parts,
+        covers,
+    })
 }
 
-/// How top-level steps `steps` of tree `segment` ended, step by step.
-fn part_signature(segment: &Segment, steps: &[usize]) -> Vec<String> {
-    let Ok(reply) = serde_json::from_str::<Value>(&segment.reply) else {
-        return Vec::new();
-    };
-    let mut at = 0;
-    let mut out = Vec::new();
-    for (c, child) in clauses::top_level(&reply["rtdl"]).into_iter().enumerate() {
-        let n = crate::speculation::do_nodes(child).len();
-        if steps.contains(&c) {
-            out.extend(segment.signature.iter().skip(at).take(n).cloned());
-        }
-        at += n;
+/// How programs fared, by shape: the kept runs that made each, and the
+/// served ones that failed.
+fn records(programs: &[Program], failed: &[Failed]) -> HashMap<String, Record> {
+    let mut out: HashMap<String, Record> = HashMap::new();
+    for program in programs {
+        out.entry(program.shape.clone()).or_default().kept += 1;
+    }
+    for f in failed {
+        out.entry(f.shape.clone()).or_default().failed += 1;
     }
     out
 }
 
-/// Whether top-level steps `steps` of kept tree `segment` ended well and name
-/// no step outside them but by op_id (an earlier tree's step).
+/// How steps `steps` (numbered as in the tree) of tree `segment` ended.
+fn part_signature(segment: &Segment, steps: &[usize]) -> Vec<String> {
+    steps
+        .iter()
+        .filter_map(|&i| segment.signature.get(i).cloned())
+        .collect()
+}
+
+/// Whether steps `steps` of kept tree `segment`, cut out of it, make a tree
+/// ([`clauses::slice`]) that names no step outside it but by op_id (an
+/// earlier tree's step).
 fn serves_alone(segment: &Segment, steps: &[usize]) -> bool {
     let Ok(reply) = serde_json::from_str::<Value>(&segment.reply) else {
         return false;
     };
-    let top = clauses::top_level(&reply["rtdl"]);
-    let mut at = 0;
-    let mut binds = HashSet::new();
-    let mut names = Vec::new();
-    for (c, child) in top.into_iter().enumerate() {
-        let dos = crate::speculation::do_nodes(child);
-        if steps.contains(&c) {
-            let ended = segment.signature[at.min(segment.signature.len())..]
-                .iter()
-                .take(dos.len());
-            if ended.clone().count() < dos.len()
-                || ended.into_iter().any(|e| e != "ok" && e != "empty")
-            {
-                return false;
-            }
-            binds.extend(
-                dos.iter()
-                    .filter_map(|n| n["bind"].as_str().map(String::from)),
-            );
-            names.extend(nodes(child).into_iter().filter_map(|v| {
-                let fields = v.as_object()?;
-                crate::expression::is_reference(fields)
-                    .then(|| fields.get("var")?.as_str().map(String::from))?
-            }));
-        }
-        at += dos.len();
-    }
-    names
+    let Some(tree) = clauses::slice(&reply["rtdl"], steps) else {
+        return false;
+    };
+    let binds: HashSet<&str> = crate::speculation::do_nodes(&tree)
         .iter()
-        .all(|name| binds.contains(name) || crate::rtdl_stream::is_op_id(name))
+        .filter_map(|n| n["bind"].as_str())
+        .collect();
+    nodes(&tree).into_iter().all(|v| {
+        let Some(fields) = v.as_object() else {
+            return true;
+        };
+        let name = fields.get("var").and_then(Value::as_str);
+        !crate::expression::is_reference(fields)
+            || name.is_some_and(|n| binds.contains(n) || crate::rtdl_stream::is_op_id(n))
+    })
 }
 
 /// `spans` with, for each place they rename, the room it stands in (`rooms_of`
@@ -1469,31 +1692,41 @@ fn load(path: &Path) -> Result<Store, String> {
     }
 }
 
-/// Add `episode` to the store at `path`, at most [`KEEP`] runs per command
-/// and [`MAX_RUNS`] in all, the oldest dropped; whether it was added. A
-/// read-only store (a memory frozen for comparison) is left as it is, and so
-/// is one that cannot be read, rather than replaced by this run alone.
-fn keep(path: &Path, episode: Episode) -> Result<bool, String> {
+/// Add `episode`, if any, to the store at `path`, at most [`KEEP`] runs per
+/// command and [`MAX_RUNS`] in all, and the programs that `failed`, at most
+/// [`MAX_RUNS`], the oldest dropped; whether the run was added. A read-only
+/// store (a memory frozen for comparison) is left as it is, and so is one that
+/// cannot be read, rather than replaced by this run alone.
+fn keep(path: &Path, episode: Option<Episode>, failed: Vec<Failed>) -> Result<bool, String> {
+    if episode.is_none() && failed.is_empty() {
+        return Ok(false);
+    }
     let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
     if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
         return Ok(false);
     }
     let mut store = load(path)?;
-    let same = |e: &Episode| e.command == episode.command;
-    while store.episodes.iter().filter(|e| same(e)).count() >= KEEP {
-        if let Some(oldest) = store.episodes.iter().position(same) {
-            store.episodes.remove(oldest);
+    let added = episode.is_some();
+    if let Some(episode) = episode {
+        let same = |e: &Episode| e.command == episode.command;
+        while store.episodes.iter().filter(|e| same(e)).count() >= KEEP {
+            if let Some(oldest) = store.episodes.iter().position(same) {
+                store.episodes.remove(oldest);
+            }
         }
+        store.episodes.push(episode);
     }
-    store.episodes.push(episode);
+    store.failed.extend(failed);
     let over = store.episodes.len().saturating_sub(MAX_RUNS);
     store.episodes.drain(..over);
+    let over = store.failed.len().saturating_sub(MAX_RUNS);
+    store.failed.drain(..over);
     let text = serde_json::to_string(&store).map_err(|e| e.to_string())?;
     let partial = path.with_extension("json.partial");
     std::fs::write(&partial, text)
         .and_then(|()| std::fs::rename(&partial, path))
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(true)
+    Ok(added)
 }
 
 /// How each `do` step of a tree ended.
@@ -1971,7 +2204,7 @@ fn replace_spans(text: &str, spans: &[(String, String)]) -> String {
             hits.extend(found.map(|(start, end)| (start, end, replacement.clone())));
         }
     }
-    hits.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+    hits.sort_by_key(|(start, end, _)| (*start, Reverse(*end)));
     let mut out = String::new();
     let mut at = 0;
     for (start, end, replacement) in hits {
@@ -2399,6 +2632,10 @@ mod tests {
             bound: HashMap::new(),
             kept: Vec::new(),
             programs: Vec::new(),
+            records: HashMap::new(),
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: Vec::new(),
             serving: false,
             served_whole: false,
             stopped: None,
@@ -3421,19 +3658,132 @@ mod tests {
             when: 0.0,
         };
         for _ in 0..KEEP + 1 {
-            assert!(keep(&path, episode("a")).unwrap());
+            assert!(keep(&path, Some(episode("a")), Vec::new()).unwrap());
         }
-        assert!(keep(&path, episode("b")).unwrap());
+        assert!(keep(&path, Some(episode("b")), Vec::new()).unwrap());
         let store = load(&path).unwrap();
         assert_eq!(store.episodes.len(), KEEP + 1);
         std::fs::write(&path, "{").unwrap();
-        assert!(keep(&path, episode("c")).is_err());
+        assert!(keep(&path, Some(episode("c")), Vec::new()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
         std::fs::write(&path, r#"{"episodes": []}"#).unwrap();
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         std::fs::set_permissions(&path, permissions).unwrap();
-        assert!(!keep(&path, episode("c")).unwrap());
+        assert!(!keep(&path, Some(episode("c")), Vec::new()).unwrap());
         assert_eq!(load(&path).unwrap().episodes.len(), 0);
+        // Failures of a run not kept are kept all the same, where the store may change.
+        let failed = Failed {
+            shape: "Take: pick".into(),
+            when: 1.0,
+        };
+        assert!(!keep(&path, None, vec![failed.clone()]).unwrap());
+        assert!(load(&path).unwrap().failed.is_empty());
+        let other = dir.path().join("task_memory-clauses.json");
+        assert!(!keep(&other, None, vec![failed.clone()]).unwrap());
+        assert!(keep(&other, Some(episode("d")), vec![failed.clone()]).unwrap());
+        let store = load(&other).unwrap();
+        assert_eq!(
+            (store.episodes.len(), store.failed),
+            (1, vec![failed.clone(), failed])
+        );
+    }
+
+    #[test]
+    fn a_clause_the_planner_wrote_inside_another_has_a_program_of_its_own() {
+        let reachable =
+            |var: &str| json!({"op": "eq", "args": [{"var": var, "path": ["reachable"]}, true]});
+        let segments = vec![
+            Segment {
+                reply: json!({"rtdl": {"op": "sequence", "children": [
+                    {"op": "do", "cap": "navigate", "args": {"goal": goal(1.0, 1.0)}},
+                    {"op": "do", "cap": "find", "args": {"label": "mangosteen", "region": "kitchen"}},
+                ]}})
+                .to_string(),
+                contracts: vec!["x/navigate".into(), "x/find".into()],
+                signature: vec!["ok".into(); 2],
+                robot: Some((0.0, 0.0)),
+                places: HashMap::from([("kitchen".into(), (1.0, 1.0))]),
+                ..Default::default()
+            },
+            Segment {
+                reply: json!({"rtdl": {"op": "sequence", "children": [
+                    {"op": "do", "cap": "goal_near", "args": {"object_id": "scene.object.1"}, "bind": "fruit"},
+                    {"op": "if", "condition": reachable("fruit"), "then": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "navigate", "args": {"goal": {"var": "fruit", "path": ["goal"]}}},
+                        {"op": "do", "cap": "pick", "args": {"object": "mangosteen"}},
+                        {"op": "do", "cap": "goal_region", "args": {"region_id": "poi.stand"}, "bind": "stand"},
+                        {"op": "if", "condition": reachable("stand"), "then": {"op": "sequence", "children": [
+                            {"op": "do", "cap": "navigate", "args": {"goal": {"var": "stand", "path": ["goal"]}}},
+                            {"op": "do", "cap": "place", "args": {"target": "tv stand"}},
+                        ]}},
+                    ]}},
+                ]}})
+                .to_string(),
+                contracts: ["x/goal_near", "x/navigate", "x/pick", "x/goal_region", "x/navigate", "x/place"]
+                    .map(String::from)
+                    .into(),
+                signature: vec!["ok".into(); 6],
+                places: HashMap::from([("tv stand".into(), (3.0, 3.0)), ("poi.stand".into(), (3.0, 3.0))]),
+                ..Default::default()
+            },
+        ];
+        let kept = [Episode {
+            command: "Find a mangosteen in the kitchen then grasp it and put it on the tv stand"
+                .into(),
+            segments,
+            when: 0.0,
+        }];
+        let programs = programs(&kept);
+        let shapes: Vec<(usize, usize, &str)> = programs
+            .iter()
+            .map(|p| (p.clause, p.last, p.shape.as_str()))
+            .collect();
+        assert!(shapes.contains(&(
+            1,
+            2,
+            "Take Put: goal_near navigate pick goal_region navigate place"
+        )));
+        assert!(shapes.contains(&(1, 1, "Take: goal_near navigate pick")));
+        assert!(shapes.contains(&(0, 0, "Find: navigate find")));
+        let put = programs
+            .iter()
+            .find(|p| (p.clause, p.last) == (2, 2))
+            .unwrap();
+        assert_eq!(put.parts, [(1, vec![3, 4, 5])]);
+        assert_eq!(put.covers, [(2, 2)]);
+        let take_put = programs.iter().find(|p| (p.clause, p.last) == (1, 2));
+        assert_eq!(take_put.unwrap().covers, [(1, 2)]);
+        // A find that found nothing did not do its clause's work.
+        let mut empty = kept.clone();
+        empty[0].segments[0].signature[1] = "empty".into();
+        assert!(super::programs(&empty).iter().all(|p| p.clause > 0));
+        assert_eq!(put.shape, "Put: goal_region navigate place");
+    }
+
+    #[test]
+    fn programs_that_keep_failing_rank_lower_then_are_not_served() {
+        let command = "Find a bowl in the living room then take it and give it to me";
+        let mut memory = clause_memory(command);
+        let clauses = clauses::split(command);
+        let take = memory.programs_for(&clauses, 1);
+        let (p, _) = take.first().unwrap();
+        let shape = memory.programs[*p].shape.clone();
+        assert_eq!(shape, "Take: goal_near navigate pick");
+        let failed = |n: usize| {
+            vec![
+                Failed {
+                    shape: shape.clone(),
+                    when: 0.0
+                };
+                n
+            ]
+        };
+        memory.records = records(&memory.programs, &failed(1));
+        assert_eq!(memory.records[&shape], Record { kept: 1, failed: 1 });
+        assert!(memory.records[&shape].score() < Record { kept: 1, failed: 0 }.score());
+        assert!(memory.programs_for(&clauses, 1).iter().any(|(q, _)| q == p));
+        memory.records = records(&memory.programs, &failed(2));
+        assert!(!memory.programs_for(&clauses, 1).iter().any(|(q, _)| q == p));
     }
 }
