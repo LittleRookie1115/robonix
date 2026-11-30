@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 mod clauses;
+mod curation;
 use clauses::Clause;
+use curation::{Lesson, Recovery};
 
 /// A point on the map.
 type Point = (f64, f64);
@@ -101,6 +103,32 @@ const NUMBERS: &[&str] = &[
 /// Keys whose values name parts of the tree rather than the world, which
 /// spans are not put into.
 const STRUCTURE: &[&str] = &["op", "cap", "bind", "var", "op_id"];
+/// Hypernym category words that Scene `find` does not match directly.
+const CATEGORY_WORDS: &[&str] = &[
+    "food",
+    "foods",
+    "drink",
+    "drinks",
+    "beverage",
+    "beverages",
+    "snack",
+    "snacks",
+    "fabric",
+    "fabrics",
+    "clothing",
+    "clothes",
+    "toy",
+    "toys",
+    "fruit",
+    "fruits",
+    "cleaning supply",
+    "cleaning supplies",
+    "dish",
+    "dishes",
+    "cutlery",
+    "kitchenware",
+    "tableware",
+];
 
 /// What the decision model is asked where programs for a clause fared alike
 /// but do different steps.
@@ -161,7 +189,7 @@ struct Segment {
     /// Where the robot was on the map when the tree went out, if the state view knew.
     robot: Option<Point>,
     /// Whether the reply came from memory.
-    #[serde(skip)]
+    #[serde(default)]
     reused: bool,
     /// Its plan's id and the node indices of its `do` steps.
     #[serde(skip)]
@@ -189,6 +217,12 @@ struct Store {
     /// ([`Mode::Clauses`]): a program that keeps failing is no longer served.
     #[serde(default)]
     failed: Vec<Failed>,
+    /// Distilled environment/skill lessons from post-task curation.
+    #[serde(default)]
+    lessons: Vec<Lesson>,
+    /// Verified failure-recovery segments from post-task curation.
+    #[serde(default)]
+    recoveries: Vec<Recovery>,
 }
 
 /// A served clause program whose steps failed.
@@ -384,6 +418,28 @@ pub(crate) struct TaskMemory {
     serving_clauses: Vec<usize>,
     /// Where this run's robot was when the task began, if the state view knew.
     began_at: Option<Point>,
+    /// Whether post-task slow-model curation and strict serving guards are active.
+    curate: bool,
+    /// Whether state-view efficiency and Tree 0 cold-start/cross-domain gates are active.
+    state_gate: bool,
+    /// Whether adjacent bindable single-part clause programs are merged into one tree.
+    merge_clauses: bool,
+    /// Whether distilled lessons are injected into slow-model and D3 context (Orbit B).
+    use_lessons: bool,
+    /// Whether curated failure recoveries are served after a failed tree.
+    use_recovery: bool,
+    /// Recovery indices already tried this turn.
+    tried_recoveries: HashSet<usize>,
+    /// Whether ready D3 replies take precedence over memory on Tree 1+.
+    after_d3: bool,
+    /// Whether memory T1 screening overlaps with tree execution and reuses fresh state objects.
+    overlap: bool,
+    /// Background task pre-computing T1 shape choices (`self.chosen`) while a tree executes.
+    prefetch: Option<tokio::task::JoinHandle<HashMap<usize, Option<String>>>>,
+    /// Distilled lessons loaded from the store.
+    lessons: Vec<Lesson>,
+    /// Curated failure recoveries loaded from the store.
+    recoveries: Vec<Recovery>,
 }
 
 fn log(event: Value) {
@@ -415,6 +471,15 @@ impl TaskMemory {
         } else {
             Vec::new()
         };
+        let curate = context["curate_memory"].as_bool().unwrap_or(false);
+        let state_gate = context["memory_state_gate"].as_bool().unwrap_or(false);
+        let merge_clauses = context["memory_merge_clauses"].as_bool().unwrap_or(false);
+        let use_lessons = context["memory_lessons"].as_bool().unwrap_or(false);
+        let use_recovery = context["memory_recovery"].as_bool().unwrap_or(false);
+        let after_d3 = context["memory_after_d3"].as_bool().unwrap_or(false);
+        let overlap = context["memory_overlap"].as_bool().unwrap_or(false);
+        let lessons = store.lessons;
+        let recoveries = store.recoveries;
         let programs = programs(&all);
         let records = records(&programs, &store.failed);
         let mut aligned: Vec<(usize, Aligned)> = store
@@ -469,12 +534,160 @@ impl TaskMemory {
             in_clause: None,
             serving_clauses: Vec::new(),
             began_at: None,
+            curate,
+            state_gate,
+            merge_clauses,
+            use_lessons,
+            use_recovery,
+            tried_recoveries: HashSet::new(),
+            after_d3,
+            overlap,
+            prefetch: None,
+            lessons,
+            recoveries,
         })
     }
 
     /// Every step's output this turn, by op_id, for filling in references.
     pub(crate) fn outputs(&self) -> &HashMap<String, String> {
         &self.outputs
+    }
+
+    /// Whether ready D3 prepared replies take precedence over memory on Tree 1+.
+    pub(crate) fn after_d3(&self) -> bool {
+        self.after_d3
+    }
+
+    /// Opportunistically harvest finished background T1 choices without waiting.
+    pub(crate) fn try_harvest_prefetch(&mut self) {
+        if self.prefetch.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = self.prefetch.take()
+            && let Ok(Some(choices)) = futures_util::FutureExt::now_or_never(handle).transpose()
+        {
+            for (k, v) in choices {
+                self.chosen.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    /// Pre-compute T1 shape selections (`choose`) for all upcoming undone clauses
+    /// in the background while the currently dispatched tree executes.
+    pub(crate) fn start_prefetch(&mut self, state: &Value) {
+        if !self.overlap || self.mode != Mode::Clauses || self.stopped.is_some() {
+            return;
+        }
+        self.try_harvest_prefetch();
+        if self.prefetch.is_some() {
+            return;
+        }
+        let clauses = clauses::split(&self.command);
+        if clauses.is_empty() {
+            return;
+        }
+        let places = self.places_now(state);
+        let done = clauses::done(&clauses, &self.run, &places, self.began_at);
+        let mut jobs: Vec<(usize, String, Vec<String>)> = Vec::new();
+        for at in 0..=clauses.len() {
+            if done.get(at).copied().unwrap_or(false)
+                || self.served_clauses.contains(&at)
+                || self.chosen.contains_key(&at)
+            {
+                continue;
+            }
+            let ranked = self.programs_for(&clauses, at, &places);
+            let open = |p: usize| {
+                let program = &self.programs[p];
+                !self.tried.contains(&p)
+                    && !(at..=at + program.last - program.clause)
+                        .any(|k| self.served_clauses.contains(&k))
+            };
+            let fared = |p: usize| {
+                let len = self.programs[p].last - self.programs[p].clause;
+                (
+                    len,
+                    self.fared(p, &place_of(&clauses, at..=at + len, &places)).0,
+                )
+            };
+            let mut open_ranked = ranked.iter().map(|(p, _)| *p).filter(|&p| open(p));
+            let Some(best) = open_ranked.next() else {
+                continue;
+            };
+            let mut shapes = vec![self.programs[best].shape.clone()];
+            for p in open_ranked.take_while(|&p| fared(p) == fared(best)) {
+                if !shapes.contains(&self.programs[p].shape) {
+                    shapes.push(self.programs[p].shape.clone());
+                }
+            }
+            if shapes.len() >= 2 {
+                let clause_text = clauses
+                    .get(at)
+                    .map_or("going back", |c| c.text.as_str())
+                    .to_string();
+                jobs.push((at, clause_text, shapes));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let cmd = clauses::command_line(&self.command).to_string();
+        let tau = self.tau;
+        log(json!({
+            "what": "prefetch_start", "tree": self.run.len(),
+            "clauses": jobs.iter().map(|(at, _, _)| *at).collect::<Vec<_>>(),
+        }));
+        self.prefetch = Some(tokio::spawn(async move {
+            let mut out = HashMap::new();
+            for (at, clause_text, shapes) in jobs {
+                let steps = |shape: &str| {
+                    shape
+                        .split_once(": ")
+                        .map_or(shape, |(_, kinds)| kinds)
+                        .to_string()
+                };
+                let criteria: serde_json::Map<String, Value> = shapes
+                    .iter()
+                    .enumerate()
+                    .map(|(k, shape)| (k.to_string(), json!(steps(shape))))
+                    .collect();
+                let state = json!({"command": cmd, "clause": clause_text});
+                let question = json!({
+                    "type": "choice",
+                    "instructions": CHOOSE_PROGRAM,
+                    "criteria": criteria,
+                });
+                let answer =
+                    crate::speculation::decide("task-memory-prefetch", state, question, |_| tau)
+                        .await;
+                let pick = answer
+                    .as_ref()
+                    .ok()
+                    .and_then(|key| key.parse::<usize>().ok())
+                    .and_then(|k| shapes.get(k).cloned());
+                out.insert(at, pick);
+            }
+            out
+        }));
+    }
+
+    async fn drain_prefetch(&mut self) {
+        let Some(handle) = self.prefetch.take() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let was_finished = handle.is_finished();
+        if let Ok(Ok(choices)) =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), handle).await
+        {
+            let count = choices.len();
+            for (k, v) in choices {
+                self.chosen.entry(k).or_insert(v);
+            }
+            log(json!({
+                "what": "prefetch_used", "tree": self.run.len(),
+                "count": count, "was_finished": was_finished,
+                "waited_ms": started.elapsed().as_millis() as u64,
+            }));
+        }
     }
 
     fn stop(&mut self, why: String) {
@@ -677,8 +890,30 @@ impl TaskMemory {
         if !tasks.is_open(&self.task_id) {
             return None;
         }
+        if self.overlap {
+            self.drain_prefetch().await;
+        }
         let reply = self.next(state, tasks.messages.len()).await?;
-        match premises_hold(reply, executor, scene).await {
+        if self.curate && self.repeats_empty_find(&reply["rtdl"], state) {
+            self.serving_clauses.clear();
+            self.in_clause = None;
+            self.serving = false;
+            self.serving_program = None;
+            log(
+                json!({"what": "refuse", "tree": self.run.len(), "why": "repeats last empty find without moving"}),
+            );
+            return None;
+        }
+        let cached_listed: Option<HashSet<String>> = self.overlap.then(|| {
+            let mut m = labels_listed(&state["objects"]);
+            for output in self.outputs.values() {
+                m.extend(labels_listed(
+                    &serde_json::from_str(output).unwrap_or_default(),
+                ));
+            }
+            m.into_keys().collect()
+        });
+        match premises_hold_with(reply, executor, scene, cached_listed).await {
             Ok(checked) => {
                 self.served_clauses
                     .extend(std::mem::take(&mut self.serving_clauses));
@@ -728,6 +963,11 @@ impl TaskMemory {
         {
             return None;
         }
+        if self.use_recovery
+            && let Some(reply) = self.next_recovery(state).await
+        {
+            return Some(reply);
+        }
         if self.whole_stopped.is_none() && !self.aligned.is_empty() {
             if let Some(reply) = self.next_whole(state).await {
                 return Some(reply);
@@ -766,7 +1006,8 @@ impl TaskMemory {
         let aligned = self.aligned[at].clone();
         let followed = self.followed(&aligned);
         let s = followed[k];
-        let kept = serde_json::from_str(&aligned.episode.segments[s].reply).unwrap_or_default();
+        let kept: Value =
+            serde_json::from_str(&aligned.episode.segments[s].reply).unwrap_or_default();
         let kept_trees = followed
             .iter()
             .map(|&f| &aligned.episode.segments[f])
@@ -774,6 +1015,19 @@ impl TaskMemory {
         let ops = kept_trees
             .flat_map(|(kept, now)| kept.op_ids.iter().cloned().zip(now.op_ids.iter().cloned()))
             .collect();
+        if self.state_gate
+            && k == 0
+            && let Some(why) = self.tree0_fast_gate(
+                &kept["rtdl"],
+                &aligned.spans,
+                &aligned.episode,
+                Some(self.room_episodes(state)),
+                state,
+            )
+        {
+            self.stop_whole(format!("tree 0: {why}"));
+            return None;
+        }
         let source = Source {
             episode: &aligned.episode,
             segment: s,
@@ -875,6 +1129,22 @@ impl TaskMemory {
                 .iter()
                 .map(|&i| clauses::kind_of(&kept.segments[*s], i))
                 .collect();
+            if self.curate {
+                let acting = clauses::acting_kinds(&kept.segments[*s], steps);
+                if matches!(acting.first().map(String::as_str), Some("pick" | "place")) {
+                    let navigated_here = did.contains(&"navigate");
+                    let navigated_prev = self.run.last().is_some_and(|prev| {
+                        prev.contracts.iter().enumerate().any(|(idx, _)| {
+                            clauses::kind_of(prev, idx) == "navigate"
+                                && prev.signature.get(idx).is_some_and(|st| st == "ok")
+                        })
+                    });
+                    if !navigated_here && !navigated_prev {
+                        tried.push(p);
+                        continue;
+                    }
+                }
+            }
             if let Some(last) = self.run.last()
                 && last.signature.iter().any(|step| step == "empty")
                 && (0..last.contracts.len())
@@ -883,9 +1153,50 @@ impl TaskMemory {
             {
                 continue;
             }
-            match self.serve_part(&clauses, p, first, at, spans, state).await {
-                Some(reply) => return Some(reply),
-                None => tried.push(p),
+            if self.state_gate && self.run.is_empty() {
+                let kept_ep = &self.kept[program.episode];
+                let place_key =
+                    place_of(&clauses, at..=at + program.last - program.clause, &places);
+                let local_kept = if place_key.is_empty() {
+                    0
+                } else {
+                    self.records
+                        .get(&at_place(&program.shape, &place_key))
+                        .map_or(0, |r| r.kept)
+                };
+                if let Ok(seg_val) = serde_json::from_str::<Value>(&kept_ep.segments[*s].reply)
+                    && let Some(why) = self.tree0_fast_gate(
+                        &seg_val["rtdl"],
+                        &spans,
+                        kept_ep,
+                        Some(local_kept),
+                        state,
+                    )
+                {
+                    tried.push(p);
+                    log(json!({"what": "gate_skip", "tree": 0, "program": p, "why": why}));
+                    continue;
+                }
+            }
+            match self
+                .serve_part_checked(&clauses, p, first, at, spans, state)
+                .await
+            {
+                Ok(mut reply) => {
+                    if self.merge_clauses && self.in_clause.is_none() {
+                        self.try_merge_next_clause(&clauses, p, &mut reply, &places, state)
+                            .await;
+                    }
+                    return Some(reply);
+                }
+                Err(why) => {
+                    tried.push(p);
+                    if self.curate
+                        && (why.contains("is listed now") || why.contains("unresolved category"))
+                    {
+                        break;
+                    }
+                }
             }
         }
         if self.refused.insert(at) {
@@ -981,11 +1292,27 @@ impl TaskMemory {
         spans: Vec<(String, String)>,
         state: &Value,
     ) -> Option<Value> {
+        self.serve_part_checked(clauses, p, part, at, spans, state)
+            .await
+            .ok()
+    }
+
+    async fn serve_part_checked(
+        &mut self,
+        clauses: &[Clause],
+        p: usize,
+        part: usize,
+        at: usize,
+        spans: Vec<(String, String)>,
+        state: &Value,
+    ) -> Result<Value, String> {
         let program = self.programs[p].clone();
         let episode = self.kept[program.episode].clone();
         let (segment, steps) = &program.parts[part];
-        let kept: Value = serde_json::from_str(&episode.segments[*segment].reply).ok()?;
-        let mut tree = clauses::slice(&kept["rtdl"], steps)?;
+        let kept: Value = serde_json::from_str(&episode.segments[*segment].reply)
+            .map_err(|e| format!("bad kept reply: {e}"))?;
+        let mut tree =
+            clauses::slice(&kept["rtdl"], steps).ok_or_else(|| "slice failed".to_string())?;
         if tree["op"] != "sequence" {
             tree = json!({"op": "sequence", "children": [tree]});
         }
@@ -1034,13 +1361,13 @@ impl TaskMemory {
                 self.serving_clauses = serves;
                 self.serving = true;
                 self.served_whole = false;
-                Some(reply)
+                Ok(reply)
             }
             Err(why) => {
                 log(
                     json!({"what": "refuse", "tree": self.run.len(), "program": p, "part": part, "why": why}),
                 );
-                None
+                Err(why)
             }
         }
     }
@@ -1291,7 +1618,7 @@ impl TaskMemory {
             .filter_map(|node| node["bind"].as_str().map(String::from))
             .collect();
         rewrite(&mut reply["rtdl"], &ids, ops, &moves, &binds)?;
-        let picked: Vec<String> = relabels.iter().map(|(_, now)| now.clone()).collect();
+        let mut picked: Vec<String> = relabels.iter().map(|(_, now)| norm_label(now)).collect();
         for (old, now) in relabels {
             put_in(&mut reply, &[(old.clone(), now.clone())]);
             bound.insert(old, json!(now));
@@ -1305,6 +1632,12 @@ impl TaskMemory {
             now.extend(labels_listed(
                 &serde_json::from_str(output).unwrap_or_default(),
             ));
+        }
+        if self.curate {
+            let extra = self
+                .finalize_curated_labels(&mut reply["rtdl"], &now, state)
+                .await?;
+            picked.extend(extra);
         }
         // What this run's own steps found is what "it" may be.
         let found: HashSet<String> = self
@@ -1333,6 +1666,26 @@ impl TaskMemory {
             return Err(format!(
                 "acts on the {label}, which this command does not name"
             ));
+        }
+        if self.curate {
+            // Prevent a kept object ID from another room (e.g. a bedroom rubiks_cube)
+            // sneaking into an unrelated command (e.g. a living room food task) when
+            // `spans` was empty on a pronoun clause like "get it".
+            for id in ids_in(&reply["rtdl"]) {
+                let lbl = now.get(&id).map(|l| norm_label(l)).unwrap_or_default();
+                if lbl.is_empty() || lbl == "person" {
+                    continue;
+                }
+                let in_said = contains_word(&said, &lbl);
+                let in_picked = picked.contains(&lbl);
+                let in_found = found.contains(&lbl);
+                let in_named_room = object_in_named_rooms(&id, &said, &state["objects"]);
+                if !in_said && !in_picked && !in_found && !in_named_room {
+                    return Err(format!(
+                        "bound {id} ({lbl}) is not in this command's rooms or found objects"
+                    ));
+                }
+            }
         }
         // Only the updates the kept planner made to the task its tree served.
         let kept_task = &kept["rtdl_parent_task_id"];
@@ -1414,7 +1767,7 @@ impl TaskMemory {
         match (chosen.as_slice(), kinds.as_slice()) {
             ([], _) => {}
             ([label], [(_, new)]) => {
-                let (id, now) = self.label_for(new, state).await;
+                let (id, now) = self.label_for_checked(new, state).await?;
                 relabels.push((label.clone(), now.clone()));
                 stands.insert(label.clone(), (id, now));
             }
@@ -1431,8 +1784,13 @@ impl TaskMemory {
             .iter()
             .filter(|(old, _)| is_object(old) && was_acted(old))
         {
-            let (id, now) = self.label_for(new, state).await;
-            if now != norm_label(new) {
+            let (id, now) = self.label_for_checked(new, state).await?;
+            let changed = if self.curate {
+                now != *new
+            } else {
+                now != norm_label(new)
+            };
+            if changed {
                 relabels.push((new.clone(), now.clone()));
                 stands.insert(norm_label(&replace_spans(old, spans)), (id, now));
             }
@@ -1522,6 +1880,635 @@ impl TaskMemory {
         known
     }
 
+    /// Strict label resolution when `curate_memory` is enabled: returns raw
+    /// Scene underscore labels and refuses unresolved category words instead
+    /// of passing hypernyms like `food` or `drink` to `scene/find`.
+    async fn label_for_checked(
+        &mut self,
+        word: &str,
+        state: &Value,
+    ) -> Result<(Option<String>, String), String> {
+        if !self.curate {
+            return Ok(self.label_for(word, state).await);
+        }
+        let norm_word = norm_label(word);
+        if let Some((id, label)) = self.labels_for.get(&norm_word).cloned() {
+            if is_category_word(&norm_label(&label)) {
+                return Err(format!("unresolved category word '{norm_word}'"));
+            }
+            return Ok((id, label));
+        }
+        let mut listed = labels_listed(&state["objects"]);
+        for output in self.outputs.values() {
+            listed.extend(labels_listed(
+                &serde_json::from_str(output).unwrap_or_default(),
+            ));
+        }
+        if let Some(raw) = listed.values().find(|l| norm_label(l) == norm_word) {
+            let known = (None, raw.clone());
+            self.labels_for.insert(norm_word, known.clone());
+            return Ok(known);
+        }
+        if is_category_word(&norm_word)
+            && let Some((id, raw)) = self.known_concrete_for_category(&norm_word, state)
+        {
+            log(json!({"what": "memory_category_bind", "word": norm_word, "label": raw, "id": id}));
+            let known = (Some(id), raw);
+            self.labels_for.insert(norm_word, known.clone());
+            return Ok(known);
+        }
+        let wanted = [norm_word.clone()];
+        let picks = crate::speculation::choose_objects(
+            "task-memory",
+            &self.command,
+            self.tau,
+            &wanted,
+            &state["objects"],
+        )
+        .await;
+        let picked = picks.as_ref().ok().and_then(|p| p.get(&norm_word));
+        if let Some((id, raw)) = picked.and_then(|id| Some((id.clone(), listed.get(id)?.clone()))) {
+            let known = (Some(id), raw);
+            self.labels_for.insert(norm_word, known.clone());
+            return Ok(known);
+        }
+        if is_category_word(&norm_word) {
+            log(json!({"what": "refuse_category", "word": norm_word, "why": picks.err()}));
+            self.labels_for
+                .insert(norm_word.clone(), (None, norm_word.clone()));
+            return Err(format!("unresolved category word '{norm_word}'"));
+        }
+        let canonical = norm_word.replace(' ', "_");
+        let known = (None, canonical);
+        self.labels_for.insert(norm_word, known.clone());
+        Ok(known)
+    }
+
+    /// Walk `tree` and ensure every `find.args.label` and non-id `pick.args.object`
+    /// uses a concrete raw Scene underscore label rather than a category word
+    /// or space-separated phrase.
+    async fn finalize_curated_labels(
+        &mut self,
+        tree: &mut Value,
+        listed: &HashMap<String, String>,
+        state: &Value,
+    ) -> Result<Vec<String>, String> {
+        let mut labels_to_resolve: Vec<String> = Vec::new();
+        collect_label_args(tree, &mut labels_to_resolve);
+        let mut map: HashMap<String, String> = HashMap::new();
+        let mut extra_picked: Vec<String> = Vec::new();
+        for raw in labels_to_resolve {
+            if map.contains_key(&raw) {
+                continue;
+            }
+            let nw = norm_label(&raw);
+            if is_category_word(&nw) {
+                let (_, resolved) = self.label_for_checked(&raw, state).await?;
+                extra_picked.push(norm_label(&resolved));
+                map.insert(raw, resolved);
+            } else if let Some(scene_lbl) = listed.values().find(|l| norm_label(l) == nw) {
+                if *scene_lbl != raw {
+                    map.insert(raw, scene_lbl.clone());
+                }
+            } else if raw.contains(' ') {
+                map.insert(raw, nw.replace(' ', "_"));
+            }
+        }
+        if !map.is_empty() {
+            rewrite_label_args(tree, &map);
+        }
+        Ok(extra_picked)
+    }
+
+    /// True if `tree`'s first `find` searches the exact same `(label, region)`
+    /// that the immediately preceding tree returned `empty` on, without the
+    /// robot having moved or `tree` navigating elsewhere (`> 0.5 m`) first.
+    fn repeats_empty_find(&self, tree: &Value, state: &Value) -> bool {
+        let Some(last) = self.run.last() else {
+            return false;
+        };
+        let Ok(last_reply) = serde_json::from_str::<Value>(&last.reply) else {
+            return false;
+        };
+        let last_dos = crate::speculation::do_nodes(&last_reply["rtdl"]);
+        let mut empty_finds: Vec<(String, String)> = Vec::new();
+        for (i, node) in last_dos.iter().enumerate() {
+            if last.signature.get(i).is_some_and(|s| s == "empty")
+                && clauses::kind_of(last, i) == "find"
+                && let Some(lbl) = node["args"]["label"].as_str()
+            {
+                let reg = node["args"]["region"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                empty_finds.push((norm_label(lbl), reg));
+            }
+        }
+        if empty_finds.is_empty() {
+            return false;
+        }
+        let now_robot = robot_at(state);
+        if let (Some(prev_r), Some(now_r)) = (last.robot, now_robot)
+            && distance(prev_r, now_r) > 0.5
+        {
+            return false;
+        }
+        let mut moved_before_find = false;
+        for node in crate::speculation::do_nodes(tree) {
+            let cap = node["cap"].as_str().unwrap_or_default();
+            let short = cap.rsplit('/').next().unwrap_or(cap);
+            if short == "navigate" {
+                if let Some(goal) = crate::watch::position(&node["args"]["goal"]) {
+                    if now_robot.is_none_or(|r| distance(r, goal) > 0.5) {
+                        moved_before_find = true;
+                    }
+                } else {
+                    moved_before_find = true;
+                }
+            } else if short == "find" {
+                if moved_before_find {
+                    return false;
+                }
+                if let Some(lbl) = node["args"]["label"].as_str() {
+                    let reg = node["args"]["region"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    return empty_finds.contains(&(norm_label(lbl), reg));
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Number of curated episodes in `self.kept` that operated in any room
+    /// named by this command (so warm rooms are not treated as cold-start).
+    fn room_episodes(&self, state: &Value) -> u32 {
+        let said = clauses::command_line(&self.command).to_lowercase();
+        let Some(map) = state["objects"].as_object() else {
+            return 0;
+        };
+        let rooms: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|r| *r != "elsewhere" && contains_word(&said, r))
+            .collect();
+        if rooms.is_empty() {
+            return 0;
+        }
+        self.kept
+            .iter()
+            .filter(|ep| {
+                let ec = clauses::command_line(&ep.command).to_lowercase();
+                rooms.iter().any(|r| contains_word(&ec, r))
+            })
+            .count() as u32
+    }
+
+    /// Resolve a hypernym category word (`food`, `drink`, `toy`, `snack`, `fabric`)
+    /// in 0 ms using curated prior episodes or lessons, grounded to an object
+    /// currently listed in `state["objects"]` inside this command's target room(s).
+    fn known_concrete_for_category(
+        &self,
+        norm_word: &str,
+        state: &Value,
+    ) -> Option<(String, String)> {
+        let said = clauses::command_line(&self.command);
+        let room_objs = objects_in_named_rooms(said, &state["objects"]);
+        if room_objs.is_empty() {
+            return None;
+        }
+        let find_live = |candidate_label: &str| -> Option<(String, String)> {
+            let cn = norm_label(candidate_label);
+            if cn.is_empty() || cn == "person" || is_category_word(&cn) {
+                return None;
+            }
+            room_objs.iter().find_map(|obj| {
+                let raw = obj["label"].as_str()?;
+                let id = obj["id"].as_str()?;
+                (norm_label(raw) == cn).then(|| (id.to_string(), raw.to_string()))
+            })
+        };
+        // 1. Check curated lessons mentioning this category (newest first).
+        for lesson in self.lessons.iter().rev() {
+            if norm_label(&lesson.key) == norm_word || contains_word(&lesson.rule, norm_word) {
+                let rule_lc = lesson.rule.to_lowercase().replace('\'', "");
+                for obj in &room_objs {
+                    if let (Some(id), Some(raw)) = (obj["id"].as_str(), obj["label"].as_str()) {
+                        let nr = norm_label(raw);
+                        if !nr.is_empty()
+                            && !is_category_word(&nr)
+                            && (contains_word(&rule_lc, &raw.to_lowercase())
+                                || contains_word(&rule_lc, &nr))
+                        {
+                            return Some((id.to_string(), raw.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Check curated episodes whose command named this category (newest first).
+        for ep in self.kept.iter().rev() {
+            let ep_cmd = clauses::command_line(&ep.command);
+            if !contains_word(ep_cmd, norm_word) {
+                continue;
+            }
+            for seg in &ep.segments {
+                let Ok(reply) = serde_json::from_str::<Value>(&seg.reply) else {
+                    continue;
+                };
+                let mut concrete = Vec::new();
+                collect_label_args(&reply["rtdl"], &mut concrete);
+                for id in ids_in(&reply["rtdl"]) {
+                    if let Some(lbl) = seg.labels.get(&id) {
+                        concrete.push(lbl.clone());
+                    }
+                }
+                concrete.extend(seg.found.iter().cloned());
+                for lbl in concrete {
+                    if let Some(found) = find_live(&lbl) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Fast zero-LLM Tree 0 gate (`memory_state_gate`): skips low-yield or
+    /// ambiguous Tree 0 candidates before spending ~1 s asking T1, letting
+    /// `opening_move` + tailored slow planning start immediately.
+    fn tree0_fast_gate(
+        &self,
+        kept_tree: &Value,
+        spans: &[(String, String)],
+        episode: &Episode,
+        local_kept: Option<u32>,
+        state: &Value,
+    ) -> Option<String> {
+        let places = Places::of(episode, state, spans, Vec::new());
+        let place_changed = spans.iter().any(|(old, _)| places.hold(old));
+        let object_changed = spans
+            .iter()
+            .any(|(old, _)| !places.hold(old) && !names_person(old));
+
+        // 1. Cold-start cross-domain Tree 0 guard: rewriting BOTH room/place and
+        // object with zero local provenance is high-risk when opening_move can
+        // already overlap Tree 0 planning.
+        if place_changed && object_changed && local_kept.unwrap_or(0) == 0 {
+            return Some("cross-room and cross-object Tree 0 with no local record".into());
+        }
+
+        // 2. Ambiguous category word on Tree 0: if a replaced object word is a
+        // hypernym category (`food`, `drink`, `toy`, `snack`, ...) and the target
+        // room has multiple objects (or no unique match), skip calling T1 on Tree 0
+        // unless this exact `(category, place)` was already handled without changing place.
+        let said = clauses::command_line(&self.command);
+        let unresolved_cat_span = spans.iter().any(|(old, new)| {
+            let nw = norm_label(new);
+            !places.hold(old)
+                && is_category_word(&nw)
+                && self.known_concrete_for_category(&nw, state).is_none()
+        });
+        if unresolved_cat_span && (place_changed || local_kept.unwrap_or(0) == 0) {
+            let room_objs = objects_in_named_rooms(said, &state["objects"]);
+            if room_objs.len() > 1 {
+                return Some(
+                    "ambiguous category word on Tree 0 with multiple listed room objects".into(),
+                );
+            }
+        }
+
+        // 3. State-view efficiency gate: if a concrete target object is already
+        // FRESHLY SEEN (`restored != true`) in the target room, don't degrade to
+        // generic room-center `goal_region` + `find` blind search.
+        let starts_room_search = {
+            let dos = crate::speculation::do_nodes(kept_tree);
+            let has_goal_region = dos.iter().any(|n| {
+                n["cap"]
+                    .as_str()
+                    .is_some_and(|c| c.ends_with("/goal_region") || c == "goal_region")
+            });
+            let has_find = dos.iter().any(|n| {
+                n["cap"]
+                    .as_str()
+                    .is_some_and(|c| c.ends_with("/find") || c == "find")
+            });
+            let has_goal_near = dos.iter().any(|n| {
+                n["cap"]
+                    .as_str()
+                    .is_some_and(|c| c.ends_with("/goal_near") || c == "goal_near")
+            });
+            has_goal_region && has_find && !has_goal_near
+        };
+        if starts_room_search {
+            let freshly_seen = objects_in_named_rooms(said, &state["objects"])
+                .into_iter()
+                .any(|obj| {
+                    obj["restored"] != true
+                        && obj["label"].as_str().is_some_and(|lbl| {
+                            let nl = norm_label(lbl);
+                            !nl.is_empty() && nl != "person" && contains_word(said, &nl)
+                        })
+                });
+            if freshly_seen {
+                return Some("target object is freshly seen; skip room-center search".into());
+            }
+        }
+        None
+    }
+
+    /// Merge the immediately following bindable single-part clause program into
+    /// `reply` as one `"op": "sequence"` tree (`memory_merge_clauses`), eliminating
+    /// an extra inter-tree gap whenever no dynamic discovery (`find`/`ask_name`)
+    /// sits between them.
+    async fn try_merge_next_clause(
+        &mut self,
+        clauses: &[Clause],
+        first_program: usize,
+        reply: &mut Value,
+        places: &HashMap<String, Point>,
+        state: &Value,
+    ) {
+        let last_served = match self.serving_clauses.iter().copied().max() {
+            Some(c) => c,
+            None => return,
+        };
+        let next_at = last_served + 1;
+        if next_at > clauses.len() || self.served_clauses.contains(&next_at) {
+            return;
+        }
+        if next_at == clauses.len()
+            && clauses
+                .get(last_served)
+                .is_some_and(|c| c.action == clauses::Action::Give)
+        {
+            return;
+        }
+        // Do not merge past a discovery step (`find` or `ask_name`): the next
+        // clause needs the live discovery output before binding/executing.
+        let first_dos = crate::speculation::do_nodes(&reply["rtdl"]);
+        let ends_with_discovery = first_dos.iter().any(|n| {
+            let cap = n["cap"].as_str().unwrap_or_default();
+            let short = cap.rsplit('/').next().unwrap_or(cap);
+            matches!(short, "find" | "ask_name")
+        });
+        if ends_with_discovery {
+            return;
+        }
+        let first_approached = first_dos.iter().any(|n| {
+            let cap = n["cap"].as_str().unwrap_or_default();
+            let short = cap.rsplit('/').next().unwrap_or(cap);
+            matches!(short, "goal_near" | "navigate")
+        });
+
+        let ranked = self.programs_for(clauses, next_at, places);
+        for (p2, spans2) in ranked {
+            if p2 == first_program || self.tried.contains(&p2) {
+                continue;
+            }
+            let prog2 = self.programs[p2].clone();
+            // Only merge single-part programs cleanly.
+            if prog2.parts.len() != 1 {
+                continue;
+            }
+            let covers2 = next_at..=next_at + prog2.last - prog2.clause;
+            if covers2
+                .clone()
+                .any(|k| self.served_clauses.contains(&k) || self.serving_clauses.contains(&k))
+            {
+                continue;
+            }
+            let (seg2, steps2) = &prog2.parts[0];
+            let kept2 = &self.kept[prog2.episode];
+            let acting2 = clauses::acting_kinds(&kept2.segments[*seg2], steps2);
+            if acting2.first().map(String::as_str) == Some("pick") && !first_approached {
+                continue;
+            }
+            let Ok(kept_val2) = serde_json::from_str::<Value>(&kept2.segments[*seg2].reply) else {
+                continue;
+            };
+            let Some(mut tree2) = clauses::slice(&kept_val2["rtdl"], steps2) else {
+                continue;
+            };
+            if tree2["op"] != "sequence" {
+                tree2 = json!({"op": "sequence", "children": [tree2]});
+            }
+            let reply2_raw = json!({"content": "", "rtdl": tree2, "task_updates": []});
+            let (ops2, looked2) =
+                self.steps_by_role(&prog2, next_at, &reply2_raw["rtdl"], clauses, state);
+            let mut spans2 = spans2;
+            for span in looked2 {
+                if !spans2.iter().any(|(old, _)| *old == span.0) {
+                    spans2.push(span);
+                }
+            }
+            let ep2 = self.kept[prog2.episode].clone();
+            let source2 = Source {
+                episode: &ep2,
+                segment: *seg2,
+                reply: reply2_raw,
+                spans: spans2,
+                whole: false,
+                ops: ops2,
+            };
+            if let Ok((inst2, _)) = self.instantiate(&source2, state).await {
+                let mut ch1 = match (
+                    reply["rtdl"]["op"].as_str(),
+                    reply["rtdl"]["children"].as_array(),
+                ) {
+                    (Some("sequence"), Some(arr)) => arr.clone(),
+                    _ => vec![reply["rtdl"].clone()],
+                };
+                let ch2 = match (
+                    inst2["rtdl"]["op"].as_str(),
+                    inst2["rtdl"]["children"].as_array(),
+                ) {
+                    (Some("sequence"), Some(arr)) => arr.clone(),
+                    _ => vec![inst2["rtdl"].clone()],
+                };
+                // Avoid colliding `bind` variable names across merged trees.
+                let binds1: HashSet<String> = crate::speculation::do_nodes(&reply["rtdl"])
+                    .iter()
+                    .filter_map(|n| n["bind"].as_str().map(String::from))
+                    .collect();
+                let collides = crate::speculation::do_nodes(&inst2["rtdl"])
+                    .iter()
+                    .filter_map(|n| n["bind"].as_str())
+                    .any(|b| binds1.contains(b));
+                if collides {
+                    continue;
+                }
+                ch1.extend(ch2);
+                let (first2, last2) = prog2.covers[0];
+                let serves2: Vec<usize> =
+                    (next_at + first2 - prog2.clause..=next_at + last2 - prog2.clause).collect();
+                self.serving_clauses.extend(serves2.iter().copied());
+                self.tried.insert(p2);
+                let text = self
+                    .serving_clauses
+                    .iter()
+                    .map(|&k| clauses.get(k).map_or("going back", |c| c.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", then ");
+                let total_steps = ch1.len();
+                reply["rtdl"] = json!({
+                    "op": "sequence",
+                    "description": text,
+                    "children": ch1,
+                });
+                reply["content"] = json!(format!("Next: {text}."));
+                reply["rtdl_description"] = json!(text);
+                log(json!({
+                    "what": "merge", "tree": self.run.len(),
+                    "programs": [first_program, p2],
+                    "clauses": self.serving_clauses, "steps": total_steps,
+                }));
+                break;
+            }
+        }
+    }
+
+    /// Distilled lessons from past runs relevant to this command (Orbit B),
+    /// injected once into round-0 `runtime_context` (after `environment_live`)
+    /// so both slow-model planning and D3 background pre-planning benefit
+    /// without disturbing the static system prompt cache.
+    pub(crate) fn lessons_section(&self, state: &Value) -> String {
+        if !self.use_lessons || self.lessons.is_empty() {
+            return String::new();
+        }
+        let said = clauses::command_line(&self.command).to_lowercase();
+        let mut command_rooms: Vec<String> = Vec::new();
+        if let Some(rooms_of) = state["rooms_of"].as_object() {
+            for (place, room) in rooms_of {
+                if contains_word(&said, place)
+                    && let Some(r) = room.as_str()
+                {
+                    command_rooms.push(r.to_lowercase());
+                }
+            }
+        }
+        let mut scored: Vec<(u8, f64, &Lesson)> = self
+            .lessons
+            .iter()
+            .filter_map(|l| {
+                let key = l.key.to_lowercase();
+                let key_norm = norm_label(&key);
+                let score = if contains_word(&said, &key)
+                    || contains_word(&said, &key_norm)
+                    || command_rooms.iter().any(|r| r == &key)
+                {
+                    3
+                } else if l.scope == "skill" || l.scope == "general" {
+                    1
+                } else {
+                    0
+                };
+                (score > 0).then_some((score, l.when, l))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut out = String::new();
+        let mut keys: Vec<&str> = Vec::new();
+        for (_, _, lesson) in scored.into_iter().take(4) {
+            let line = format!(
+                "- [{}:{}] {}
+",
+                lesson.scope, lesson.key, lesson.rule
+            );
+            if out.len() + line.len() > 600 {
+                break;
+            }
+            out.push_str(&line);
+            keys.push(&lesson.key);
+        }
+        if out.is_empty() {
+            return String::new();
+        }
+        log(json!({"what": "lessons_injected", "count": keys.len(), "keys": keys}));
+        format!(
+            "Lessons from prior runs in this arena (use concrete object labels, approach before pick/place, and anticipate these failure modes in pre-planning):
+{out}"
+        )
+    }
+
+    /// If the immediately preceding tree ended with a `failed` step, try to
+    /// serve a curated recovery segment matching `(failed_contract, place)`
+    /// immediately (bypassing a slow-model failure-replan stall).
+    async fn next_recovery(&mut self, state: &Value) -> Option<Value> {
+        let last = self.run.last()?;
+        let failed_idx = last.signature.iter().position(|s| s == "failed")?;
+        let failed_contract = clauses::kind_of(last, failed_idx);
+        if failed_contract.is_empty() || self.recoveries.is_empty() {
+            return None;
+        }
+        let said = clauses::command_line(&self.command).to_lowercase();
+        // Rank matching recoveries: exact place match first, then generic, newest first.
+        let mut candidates: Vec<(u8, usize)> = self
+            .recoveries
+            .iter()
+            .enumerate()
+            .filter(|(idx, rec)| {
+                !self.tried_recoveries.contains(idx) && rec.failed_contract == failed_contract
+            })
+            .map(|(idx, rec)| {
+                let rank = if !rec.place.is_empty() && contains_word(&said, &rec.place) {
+                    2
+                } else if rec.place.is_empty() {
+                    1
+                } else {
+                    // Different place recovery is still valid for generic pick/place approach.
+                    0
+                };
+                (rank, idx)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        for (_, idx) in candidates {
+            self.tried_recoveries.insert(idx);
+            let rec = self.recoveries[idx].clone();
+            let Ok(kept_reply) = serde_json::from_str::<Value>(&rec.segment.reply) else {
+                continue;
+            };
+            let spans = align(&rec.command, &self.command).unwrap_or_default();
+            let ep = Episode {
+                command: rec.command.clone(),
+                segments: vec![rec.segment.clone()],
+                when: rec.when,
+            };
+            let source = Source {
+                episode: &ep,
+                segment: 0,
+                reply: kept_reply,
+                spans,
+                whole: false,
+                ops: HashMap::new(),
+            };
+            if let Ok((mut reply, bound)) = self.instantiate(&source, state).await {
+                let text = format!("Recover failed {failed_contract} using curated approach");
+                reply["content"] = json!(text);
+                reply["rtdl_description"] = json!(text);
+                reply["rtdl"]["description"] = json!(text);
+                log(json!({
+                    "what": "serve_recovery", "tree": self.run.len(),
+                    "recovery": idx, "failed_contract": failed_contract,
+                    "place": rec.place, "bound": bound,
+                    "steps": rec.segment.contracts.len(),
+                }));
+                self.serving = true;
+                self.serving_program = None;
+                self.served_whole = false;
+                return Some(reply);
+            }
+        }
+        None
+    }
+
     /// A tree went out from `reply`, under the state view `state`.
     pub(crate) fn dispatched(&mut self, plan: &Plan, reply: &str, state: &Value) {
         let mut labels = labels_listed(&state["objects"]);
@@ -1593,15 +2580,29 @@ impl TaskMemory {
             values.sort();
             values.dedup();
         }
+        let failed_reused = segment.reused && segment.signature.iter().any(|step| step == "failed");
         log(json!({
             "what": "ended", "tree": at, "plan_id": plan_id, "reused": segment.reused,
             "signature": segment.signature,
         }));
+        if self.curate && failed_reused {
+            let clauses = clauses::split(&self.command);
+            let places: HashMap<String, Point> =
+                self.run.iter().flat_map(|s| s.places.clone()).collect();
+            let owned = clauses::owners(&clauses, &self.run, &places, self.began_at);
+            for o in owned.into_iter().filter(|o| o.segment == at) {
+                self.served_clauses.insert(o.clause);
+            }
+        }
     }
 
     /// The turn ended: keep this run if every tree ended and the one task they
-    /// were all filed under is done.
-    pub(crate) fn finish(self, tasks: &TaskTable) {
+    /// were all filed under is done. When `curate_memory` is enabled and `vlm`
+    /// is provided, spawns asynchronous slow-model curation off the critical path.
+    pub(crate) fn finish(mut self, tasks: &TaskTable, vlm: Option<crate::vlm::VlmClient>) {
+        if let Some(handle) = self.prefetch.take() {
+            handle.abort();
+        }
         let owner_of = |s: &Segment| {
             let (plan_id, _) = s.plan.as_ref()?;
             tasks.task_of_tree(plan_id)
@@ -1631,12 +2632,63 @@ impl TaskMemory {
             .collect();
         let shapes: Vec<&str> = failed.iter().map(|f| f.shape.as_str()).collect();
         let shapes = json!(shapes);
+        let store_path = path(self.mode);
+
+        if self.curate {
+            if !failed.is_empty()
+                && let Err(why) = keep(&store_path, None, failed)
+            {
+                warn!("[pilot/segue] task memory failures not saved: {why}");
+            }
+            let all_reused = trees > 0 && reused == trees;
+            let will_curate = done && complete && !all_reused && trees > 0;
+            log(json!({
+                "what": "finish", "done": done, "complete": complete, "kept": false,
+                "curate_spawned": will_curate, "skipped_all_reused": all_reused,
+                "trees": trees, "reused": reused, "stopped": self.stopped, "failed": shapes,
+            }));
+            if will_curate {
+                let episode = Episode {
+                    command: self.command,
+                    segments: self.run,
+                    when,
+                };
+                if let Some(vlm) = vlm {
+                    tokio::spawn(async move {
+                        let curated = curation::curate_episode(vlm, episode).await;
+                        let saved = keep_with_extras(
+                            &store_path,
+                            curated.episode,
+                            Vec::new(),
+                            curated.lessons,
+                            curated.recoveries,
+                        );
+                        if let Err(why) = saved {
+                            warn!("[pilot/segue] curated task memory not saved: {why}");
+                        }
+                    });
+                } else {
+                    let curated = curation::prune_deterministic(&episode);
+                    if let Err(why) = keep_with_extras(
+                        &store_path,
+                        curated.episode,
+                        Vec::new(),
+                        curated.lessons,
+                        curated.recoveries,
+                    ) {
+                        warn!("[pilot/segue] pruned task memory not saved: {why}");
+                    }
+                }
+            }
+            return;
+        }
+
         let episode = (done && complete).then_some(Episode {
             command: self.command,
             segments: self.run,
             when,
         });
-        let kept = keep(&path(self.mode), episode, failed).unwrap_or_else(|why| {
+        let kept = keep(&store_path, episode, failed).unwrap_or_else(|why| {
             warn!("[pilot/segue] task memory not saved: {why}");
             false
         });
@@ -1980,7 +3032,17 @@ fn load(path: &Path) -> Result<Store, String> {
 /// store (a memory frozen for comparison) is left as it is, and so is one that
 /// cannot be read, rather than replaced by this run alone.
 fn keep(path: &Path, episode: Option<Episode>, failed: Vec<Failed>) -> Result<bool, String> {
-    if episode.is_none() && failed.is_empty() {
+    keep_with_extras(path, episode, failed, Vec::new(), Vec::new())
+}
+
+fn keep_with_extras(
+    path: &Path,
+    episode: Option<Episode>,
+    failed: Vec<Failed>,
+    lessons: Vec<Lesson>,
+    recoveries: Vec<Recovery>,
+) -> Result<bool, String> {
+    if episode.is_none() && failed.is_empty() && lessons.is_empty() && recoveries.is_empty() {
         return Ok(false);
     }
     let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1999,6 +3061,8 @@ fn keep(path: &Path, episode: Option<Episode>, failed: Vec<Failed>) -> Result<bo
         store.episodes.push(episode);
     }
     store.failed.extend(failed);
+    curation::merge_lessons(&mut store.lessons, lessons);
+    curation::merge_recoveries(&mut store.recoveries, recoveries);
     let over = store.episodes.len().saturating_sub(MAX_RUNS);
     store.episodes.drain(..over);
     let over = store.failed.len().saturating_sub(MAX_RUNS);
@@ -2009,6 +3073,122 @@ fn keep(path: &Path, episode: Option<Episode>, failed: Vec<Failed>) -> Result<bo
         .and_then(|()| std::fs::rename(&partial, path))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(added)
+}
+
+fn is_category_word(norm_word: &str) -> bool {
+    CATEGORY_WORDS.contains(&norm_word)
+}
+
+fn objects_in_named_rooms<'a>(command: &str, objects: &'a Value) -> Vec<&'a Value> {
+    let Some(map) = objects.as_object() else {
+        return Vec::new();
+    };
+    let named: Vec<(&String, &Value)> = map
+        .iter()
+        .filter(|(room, _)| *room != "elsewhere" && contains_word(command, room))
+        .collect();
+    let iter = if named.is_empty() {
+        map.iter().collect::<Vec<_>>()
+    } else {
+        named
+    };
+    iter.into_iter()
+        .flat_map(|(_, arr)| arr.as_array().into_iter().flatten())
+        .filter(|obj| obj["label"].as_str() != Some("person"))
+        .collect()
+}
+
+fn object_in_named_rooms(id: &str, command: &str, objects: &Value) -> bool {
+    let Some(map) = objects.as_object() else {
+        return false;
+    };
+    let named: Vec<(&String, &Value)> = map
+        .iter()
+        .filter(|(room, _)| *room != "elsewhere" && contains_word(command, room))
+        .collect();
+    if named.is_empty() {
+        return true;
+    }
+    named.into_iter().any(|(_, arr)| {
+        arr.as_array()
+            .into_iter()
+            .flatten()
+            .any(|obj| obj["id"].as_str() == Some(id))
+    })
+}
+
+fn collect_label_args(value: &Value, out: &mut Vec<String>) {
+    let Some(map) = value.as_object() else {
+        if let Some(arr) = value.as_array() {
+            for v in arr {
+                collect_label_args(v, out);
+            }
+        }
+        return;
+    };
+    if map.get("op").and_then(Value::as_str) == Some("do") {
+        let cap = map.get("cap").and_then(Value::as_str).unwrap_or_default();
+        let short = cap.rsplit('/').next().unwrap_or(cap);
+        if short == "find"
+            && let Some(lbl) = map
+                .get("args")
+                .and_then(|a| a.get("label"))
+                .and_then(Value::as_str)
+            && !lbl.is_empty()
+            && !lbl.eq_ignore_ascii_case("person")
+        {
+            out.push(lbl.to_string());
+        }
+        if short == "pick"
+            && let Some(obj) = map
+                .get("args")
+                .and_then(|a| a.get("object"))
+                .and_then(Value::as_str)
+            && !obj.is_empty()
+            && !obj.starts_with("scene.object.")
+        {
+            out.push(obj.to_string());
+        }
+    }
+    for v in map.values() {
+        collect_label_args(v, out);
+    }
+}
+
+fn rewrite_label_args(value: &mut Value, replacements: &HashMap<String, String>) {
+    let Some(map) = value.as_object_mut() else {
+        if let Some(arr) = value.as_array_mut() {
+            for v in arr {
+                rewrite_label_args(v, replacements);
+            }
+        }
+        return;
+    };
+    if map.get("op").and_then(Value::as_str) == Some("do") {
+        let cap = map
+            .get("cap")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let short = cap.rsplit('/').next().unwrap_or(&cap);
+        if short == "find"
+            && let Some(args) = map.get_mut("args").and_then(Value::as_object_mut)
+            && let Some(lbl) = args.get("label").and_then(Value::as_str).map(String::from)
+            && let Some(rep) = replacements.get(&lbl)
+        {
+            args.insert("label".into(), json!(rep));
+        }
+        if short == "pick"
+            && let Some(args) = map.get_mut("args").and_then(Value::as_object_mut)
+            && let Some(obj) = args.get("object").and_then(Value::as_str).map(String::from)
+            && let Some(rep) = replacements.get(&obj)
+        {
+            args.insert("object".into(), json!(rep));
+        }
+    }
+    for v in map.values_mut() {
+        rewrite_label_args(v, replacements);
+    }
 }
 
 /// How each `do` step of a tree ended.
@@ -2843,15 +4023,30 @@ fn cut(mut reply: Value, at: usize) -> Option<String> {
 /// longer finds clear or whose object Scene no longer lists, with a note for
 /// the planner saying so; why not, if nothing would be left. Unchecked where
 /// Scene does not answer.
+#[allow(dead_code)]
 async fn premises_hold(
     reply: Value,
     executor: &ExecutorConn,
     scene: Option<&SceneProviders>,
 ) -> Result<(String, Option<String>), String> {
+    premises_hold_with(reply, executor, scene, None).await
+}
+
+async fn premises_hold_with(
+    reply: Value,
+    executor: &ExecutorConn,
+    scene: Option<&SceneProviders>,
+    cached_listed: Option<HashSet<String>>,
+) -> Result<(String, Option<String>), String> {
     let Some(scene) = scene else {
         return Ok((reply.to_string(), None));
     };
-    let listed = state_context::listed(executor, &scene.find).await;
+    let listed: Option<HashSet<String>> = match cached_listed {
+        Some(set) if !set.is_empty() => Some(set),
+        _ => state_context::listed(executor, &scene.find)
+            .await
+            .map(|m| m.into_keys().collect()),
+    };
     for (at, premise) in premises(&reply) {
         let why = match premise {
             Premise::Goal(goal) => match &scene.goal_clear {
@@ -2863,7 +4058,7 @@ async fn premises_hold(
             },
             Premise::Object(id) => listed
                 .as_ref()
-                .filter(|listed| !listed.contains_key(&id))
+                .filter(|listed| !listed.contains(&id))
                 .map(|_| format!("{id} is no longer listed")),
         };
         if let Some(why) = why {
@@ -2928,6 +4123,17 @@ mod tests {
             in_clause: None,
             serving_clauses: Vec::new(),
             began_at: None,
+            curate: false,
+            state_gate: false,
+            merge_clauses: false,
+            use_lessons: false,
+            use_recovery: false,
+            tried_recoveries: HashSet::new(),
+            after_d3: false,
+            overlap: false,
+            prefetch: None,
+            lessons: Vec::new(),
+            recoveries: Vec::new(),
         }
     }
 
@@ -4274,5 +5480,589 @@ mod tests {
                 .iter()
                 .any(|(q, _)| q == p)
         );
+    }
+
+    #[tokio::test]
+    async fn curated_mode_keeps_underscore_labels_and_refuses_unresolved_categories() {
+        let reply = json!({"content": "", "rtdl": {"op": "sequence", "children": [
+            {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "bowl", "region": "kitchen"}},
+            {"op": "do", "cap": "robonix/skill/manipulation/pick", "args": {"object": "bowl"}},
+        ]}});
+        let segment = Segment {
+            reply: reply.to_string(),
+            contracts: vec![
+                "robonix/system/scene/find".into(),
+                "robonix/skill/manipulation/pick".into(),
+            ],
+            signature: vec!["ok".into(), "ok".into()],
+            ..Default::default()
+        };
+        let state = json!({
+            "objects": {"kitchen": [{"id": "scene.object.1", "label": "red_bell_pepper"}]},
+            "places": []
+        });
+        // Multi-word concrete object preserves raw Scene underscore label.
+        let mut memory = memory(
+            "Find a bowl in the kitchen",
+            "Find a red bell pepper in the kitchen",
+            vec![segment.clone()],
+        );
+        memory.curate = true;
+        let (served, _) = bind(&mut memory, &state).await.unwrap();
+        assert_eq!(at(&served, 0)["label"], "red_bell_pepper");
+        assert_eq!(at(&served, 1)["object"], "red_bell_pepper");
+
+        // Unresolved category word is refused instead of searching "drink".
+        let mut memory = super::tests::memory(
+            "Find a bowl in the kitchen",
+            "Find a drink in the kitchen",
+            vec![segment],
+        );
+        memory.curate = true;
+        let err = bind(&mut memory, &state).await.unwrap_err();
+        assert!(err.contains("unresolved category"), "got: {err}");
+    }
+
+    #[test]
+    fn curated_mode_blocks_semantic_empty_find_repeat_across_shapes() {
+        let prev = Segment {
+            reply: json!({"rtdl": {"op": "sequence", "children": [
+                {"op": "do", "cap": "robonix/system/scene/goal_region", "args": {"region_id": "kitchen"}},
+                {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}}},
+                {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "lemon", "region": "kitchen"}},
+            ]}}).to_string(),
+            contracts: vec![
+                "robonix/system/scene/goal_region".into(),
+                "robonix/skill/navigation/navigate".into(),
+                "robonix/system/scene/find".into(),
+            ],
+            signature: vec!["ok".into(), "ok".into(), "empty".into()],
+            robot: Some((1.0, -5.0)),
+            ..Default::default()
+        };
+        let mut memory = memory(
+            "Go to the kitchen then locate a lemon",
+            "Go to the kitchen then locate a lemon",
+            vec![],
+        );
+        memory.curate = true;
+        memory.run.push(prev);
+        let state = json!({"robot": {"x": 1.1, "y": -5.0}, "places": [], "objects": {}});
+        let repeat_find = json!({"op": "sequence", "children": [
+            {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "lemon", "region": "kitchen"}}
+        ]});
+        assert!(memory.repeats_empty_find(&repeat_find, &state));
+        let moved_find = json!({"op": "sequence", "children": [
+            {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 3.0, "y": -5.0}}}}},
+            {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "lemon", "region": "kitchen"}}
+        ]});
+        assert!(!memory.repeats_empty_find(&moved_find, &state));
+    }
+
+    #[test]
+    fn curation_strips_diagnostics_empty_failed_and_bad_lessons() {
+        let ep = Episode {
+            command: "Find a lemon in the kitchen then take it".into(),
+            when: 100.0,
+            segments: vec![
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}}},
+                        {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "lemon", "region": "kitchen"}},
+                        {"op": "do", "cap": "robonix/primitive/camera/snapshot", "args": {}},
+                    ]}}).to_string(),
+                    op_ids: vec!["a-1".into(), "a-2".into(), "a-3".into()],
+                    contracts: vec![
+                        "robonix/skill/navigation/navigate".into(),
+                        "robonix/system/scene/find".into(),
+                        "robonix/primitive/camera/snapshot".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into(), "ok".into()],
+                    ..Default::default()
+                },
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "robonix/skill/manipulation/pick", "args": {"object": "lemon"}},
+                    ]}}).to_string(),
+                    op_ids: vec!["b-1".into()],
+                    contracts: vec!["robonix/skill/manipulation/pick".into()],
+                    signature: vec!["failed".into()],
+                    ..Default::default()
+                },
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "robonix/system/scene/goal_near", "args": {"object_id": "scene.object.9"}, "bind": "g"},
+                        {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"var": "g", "path": ["goal"]}}},
+                        {"op": "do", "cap": "robonix/skill/manipulation/pick", "args": {"object": "lemon"}},
+                        {"op": "do", "cap": "robonix/primitive/camera/snapshot", "args": {}},
+                    ]}}).to_string(),
+                    op_ids: vec!["c-1".into(), "c-2".into(), "c-3".into(), "c-4".into()],
+                    contracts: vec![
+                        "robonix/system/scene/goal_near".into(),
+                        "robonix/skill/navigation/navigate".into(),
+                        "robonix/skill/manipulation/pick".into(),
+                        "robonix/primitive/camera/snapshot".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into(), "ok".into(), "ok".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+        let raw = r#"{
+            "keep_episode": true,
+            "segments": [
+                {"tree": 0, "keep_steps": [0, 1, 2]},
+                {"tree": 1, "keep_steps": [0]},
+                {"tree": 2, "keep_steps": [0, 1, 2, 3]}
+            ],
+            "recoveries": [
+                {"failed_tree": 1, "failed_step": 0, "failed_contract": "pick", "place": "kitchen", "recovery_tree": 2, "recovery_steps": [0, 1, 2, 3]}
+            ],
+            "lessons": [
+                {"scope": "place", "key": "kitchen", "rule": "Use goal_near before pick in kitchen."},
+                {"scope": "object", "key": "lemon", "rule": "Bad lesson mentioning scene.object.9 directly."},
+                {"scope": "place", "key": "kitchen", "rule": "Bad lesson with raw coords (1.2, -5.0)."}
+            ]
+        }"#;
+        let parsed = curation::parse_curator_json(raw).unwrap();
+        let curated = curation::apply_curation(&ep, parsed);
+        let kept_ep = curated.episode.unwrap();
+        assert_eq!(kept_ep.segments.len(), 2);
+        // Both redundant snapshots and the failed tree 1 were stripped deterministically.
+        assert_eq!(kept_ep.segments[0].contracts.len(), 2);
+        assert_eq!(kept_ep.segments[1].contracts.len(), 3);
+        // Only the clean generalizable lesson survived.
+        assert_eq!(curated.lessons.len(), 1);
+        assert_eq!(curated.lessons[0].key, "kitchen");
+        // Recovery kept approach + pick without snapshot.
+        assert_eq!(curated.recoveries.len(), 1);
+        assert_eq!(curated.recoveries[0].segment.contracts.len(), 3);
+
+        // Deterministic fallback also drops failed tree and strips snapshots.
+        let det = curation::prune_deterministic(&ep);
+        let det_ep = det.episode.unwrap();
+        assert_eq!(det_ep.segments.len(), 2);
+        assert_eq!(det_ep.segments[0].contracts.len(), 2);
+        assert_eq!(det_ep.segments[1].contracts.len(), 3);
+    }
+
+    #[test]
+    fn state_gate_skips_cross_domain_and_freshly_seen_room_search_on_tree0() {
+        let seg = Segment {
+            reply: json!({"rtdl": {"op": "sequence", "children": [
+                {"op": "do", "cap": "robonix/system/scene/goal_region", "args": {"region_id": "kitchen"}},
+                {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}}},
+                {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "mangosteen", "region": "kitchen"}},
+            ]}}).to_string(),
+            places: HashMap::from([
+                ("kitchen".into(), (1.0, -5.0)),
+                ("bedroom".into(), (-3.0, 2.0)),
+            ]),
+            ..Default::default()
+        };
+        let ep = Episode {
+            command: "Find a mangosteen in the kitchen".into(),
+            segments: vec![seg.clone()],
+            when: 1.0,
+        };
+        let state = json!({
+            "places": [
+                {"name": "kitchen", "goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}},
+                {"name": "bedroom", "goal": {"pose": {"position": {"x": -3.0, "y": 2.0}}}}
+            ],
+            "objects": {
+                "bedroom": [{"id": "scene.object.1", "label": "rubiks_cube", "restored": false}],
+                "kitchen": [
+                    {"id": "scene.object.2", "label": "pepsi", "restored": true},
+                    {"id": "scene.object.3", "label": "red_bull", "restored": true}
+                ]
+            }
+        });
+        let kept_tree = serde_json::from_str::<Value>(&seg.reply).unwrap()["rtdl"].clone();
+
+        // Cross-room + cross-object with 0 local kept -> skipped immediately.
+        let mut m1 = memory(
+            "Find a mangosteen in the kitchen",
+            "Find a rubiks cube in the bedroom",
+            vec![seg.clone()],
+        );
+        m1.state_gate = true;
+        assert!(
+            m1.tree0_fast_gate(
+                &kept_tree,
+                &[
+                    ("kitchen".into(), "bedroom".into()),
+                    ("mangosteen".into(), "rubiks cube".into())
+                ],
+                &ep,
+                Some(0),
+                &state
+            )
+            .is_some()
+        );
+
+        // Same room + ambiguous category word with 2 objects listed -> skipped immediately.
+        let mut m2 = memory(
+            "Find a mangosteen in the kitchen",
+            "Find a drink in the kitchen",
+            vec![seg.clone()],
+        );
+        m2.state_gate = true;
+        assert!(
+            m2.tree0_fast_gate(
+                &kept_tree,
+                &[("mangosteen".into(), "drink".into())],
+                &ep,
+                Some(0),
+                &state
+            )
+            .is_some()
+        );
+
+        // Same room + concrete restored object (pepsi) -> allowed!
+        let mut m3 = memory(
+            "Find a mangosteen in the kitchen",
+            "Find a pepsi in the kitchen",
+            vec![seg.clone()],
+        );
+        m3.state_gate = true;
+        assert!(
+            m3.tree0_fast_gate(
+                &kept_tree,
+                &[("mangosteen".into(), "pepsi".into())],
+                &ep,
+                Some(0),
+                &state
+            )
+            .is_none()
+        );
+
+        // Freshly seen concrete object (rubiks_cube, restored=false) -> skip room-center search!
+        let mut m4 = memory(
+            "Find a mangosteen in the bedroom",
+            "Find a rubiks cube in the bedroom",
+            vec![seg],
+        );
+        m4.state_gate = true;
+        assert!(
+            m4.tree0_fast_gate(
+                &kept_tree,
+                &[("mangosteen".into(), "rubiks cube".into())],
+                &ep,
+                Some(2),
+                &state
+            )
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn adjacent_single_part_clauses_merge_into_one_tree() {
+        let ep1 = Episode {
+            command: "Find a cup in the kitchen then take it and throw it in the trash".into(),
+            when: 1.0,
+            segments: vec![
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}}},
+                        {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "cup", "region": "kitchen"}},
+                    ]}}).to_string(),
+                    op_ids: vec!["a-1".into(), "a-2".into()],
+                    contracts: vec!["robonix/skill/navigation/navigate".into(), "robonix/system/scene/find".into()],
+                    signature: vec!["ok".into(), "ok".into()],
+                    places: HashMap::from([("kitchen".into(), (1.0, -5.0))]),
+                    robot: Some((0.0, 0.0)),
+                    ..Default::default()
+                },
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "robonix/system/scene/goal_near", "args": {"object_id": "scene.object.1"}, "bind": "g1"},
+                        {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"var": "g1", "path": ["goal"]}}},
+                        {"op": "do", "cap": "robonix/skill/manipulation/pick", "args": {"object": "cup"}},
+                    ]}}).to_string(),
+                    op_ids: vec!["a-3".into(), "a-4".into(), "a-5".into()],
+                    contracts: vec![
+                        "robonix/system/scene/goal_near".into(),
+                        "robonix/skill/navigation/navigate".into(),
+                        "robonix/skill/manipulation/pick".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into(), "ok".into()],
+                    labels: HashMap::from([("scene.object.1".into(), "cup".into())]),
+                    places: HashMap::from([("kitchen".into(), (1.0, -5.0))]),
+                    ..Default::default()
+                },
+            ],
+        };
+        let ep2 = Episode {
+            command: "Find a pepsi in the kitchen then bring it to me".into(),
+            when: 2.0,
+            segments: vec![
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}}},
+                        {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "pepsi", "region": "kitchen"}},
+                    ]}}).to_string(),
+                    op_ids: vec!["b-0".into(), "b-1".into()],
+                    contracts: vec!["robonix/skill/navigation/navigate".into(), "robonix/system/scene/find".into()],
+                    signature: vec!["ok".into(), "ok".into()],
+                    places: HashMap::from([("instruction point".into(), (0.0, 0.0)), ("kitchen".into(), (1.0, -5.0))]),
+                    robot: Some((0.0, 0.0)),
+                    ..Default::default()
+                },
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 0.0, "y": 0.0}}}}},
+                        {"op": "do", "cap": "robonix/skill/manipulation/place", "args": {"target": "Adel"}},
+                    ]}}).to_string(),
+                    op_ids: vec!["b-2".into(), "b-3".into()],
+                    contracts: vec!["robonix/skill/navigation/navigate".into(), "robonix/skill/manipulation/place".into()],
+                    signature: vec!["ok".into(), "ok".into()],
+                    places: HashMap::from([("instruction point".into(), (0.0, 0.0)), ("kitchen".into(), (1.0, -5.0))]),
+                    robot: Some((1.0, -5.0)),
+                    ..Default::default()
+                },
+            ],
+        };
+        let cmd = "Find a cup in the kitchen then take it and bring it to me";
+        let kept = vec![ep1, ep2];
+        let progs = programs(&kept);
+        let recs = records(&progs, &[]);
+        let mut mem = TaskMemory {
+            mode: Mode::Clauses,
+            command: cmd.into(),
+            task_id: "t1".into(),
+            messages: 1,
+            tau: 0.7286,
+            aligned: Vec::new(),
+            run: vec![Segment {
+                reply: json!({"rtdl": {"op": "sequence", "children": [
+                    {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}}},
+                    {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "cup", "region": "kitchen"}},
+                ]}}).to_string(),
+                op_ids: vec!["r-1".into(), "r-2".into()],
+                contracts: vec!["robonix/skill/navigation/navigate".into(), "robonix/system/scene/find".into()],
+                signature: vec!["ok".into(), "ok".into()],
+                found: vec!["cup".into()],
+                places: HashMap::from([("kitchen".into(), (1.0, -5.0)), ("instruction point".into(), (0.0, 0.0))]),
+                robot: Some((0.0, 0.0)),
+                ..Default::default()
+            }],
+            outputs: HashMap::new(),
+            labels_for: HashMap::new(),
+            bound: HashMap::new(),
+            kept,
+            programs: progs,
+            records: recs,
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: Vec::new(),
+            serving: false,
+            served_whole: false,
+            stopped: None,
+            whole_stopped: Some("test".into()),
+            refused: HashSet::new(),
+            tried: HashSet::new(),
+            served_clauses: HashSet::from([0]),
+            in_clause: None,
+            serving_clauses: Vec::new(),
+            began_at: Some((0.0, 0.0)),
+            curate: true,
+            state_gate: true,
+            merge_clauses: true,
+            use_lessons: false,
+            use_recovery: false,
+            tried_recoveries: HashSet::new(),
+            after_d3: false,
+            overlap: false,
+            prefetch: None,
+            lessons: Vec::new(),
+            recoveries: Vec::new(),
+        };
+        let state = json!({
+            "places": [
+                {"name": "instruction point", "goal": {"pose": {"position": {"x": 0.0, "y": 0.0}}}},
+                {"name": "kitchen", "goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}}
+            ],
+            "objects": {"kitchen": [{"id": "scene.object.99", "label": "cup"}]}
+        });
+        let served = mem.next(&state, 1).await.unwrap();
+        // Merged `take it` (3 steps) + `bring it to me` (2 steps) into ONE 5-step sequence!
+        let dos = crate::speculation::do_nodes(&served["rtdl"]);
+        assert_eq!(dos.len(), 5);
+        assert_eq!(mem.serving_clauses, vec![1, 2]);
+    }
+
+    #[test]
+    fn lessons_section_selects_relevant_curated_lessons_within_budget() {
+        let mut m = memory(
+            "Take a bowl from the dishwasher",
+            "Take a bowl from the dishwasher",
+            vec![],
+        );
+        m.use_lessons = true;
+        m.lessons = vec![
+            Lesson {
+                scope: "place".into(),
+                key: "dishwasher".into(),
+                rule: "Approach with goal_near and navigate before pick at the dishwasher.".into(),
+                when: 10.0,
+            },
+            Lesson {
+                scope: "object".into(),
+                key: "food".into(),
+                rule: "Irrelevant living room food lesson.".into(),
+                when: 20.0,
+            },
+            Lesson {
+                scope: "skill".into(),
+                key: "place".into(),
+                rule: "Return to the instruction point before handing to Adel.".into(),
+                when: 15.0,
+            },
+        ];
+        let state = json!({"rooms_of": {"dishwasher": "kitchen"}});
+        let section = m.lessons_section(&state);
+        assert!(section.contains("dishwasher"), "got: {section}");
+        assert!(
+            section.contains("Return to the instruction point"),
+            "got: {section}"
+        );
+        assert!(
+            !section.contains("Irrelevant living room"),
+            "got: {section}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_room_object_id_is_refused_and_curated_recovery_serves_after_failure() {
+        let state = json!({
+            "places": [
+                {"name": "living room", "goal": {"pose": {"position": {"x": -3.0, "y": -4.0}}}},
+                {"name": "dishwasher", "goal": {"pose": {"position": {"x": 1.8, "y": -6.6}}}}
+            ],
+            "objects": {
+                "bedroom": [{"id": "scene.object.0126", "label": "rubiks_cube"}],
+                "kitchen": [{"id": "scene.object.0271", "label": "bowl"}],
+                "living room": [{"id": "scene.object.0300", "label": "instant_noodles"}]
+            }
+        });
+        // Cross-room rubiks_cube must be rejected on a living room food command.
+        let bad_seg = Segment {
+            reply: json!({"rtdl": {"op": "sequence", "children": [
+                {"op": "do", "cap": "robonix/system/scene/goal_near", "args": {"object_id": "scene.object.0126"}, "bind": "g"},
+                {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"var": "g", "path": ["goal"]}}},
+                {"op": "do", "cap": "robonix/skill/manipulation/pick", "args": {"object": "rubiks_cube"}},
+            ]}}).to_string(),
+            labels: HashMap::from([("scene.object.0126".into(), "rubiks_cube".into())]),
+            ..Default::default()
+        };
+        let mut m_bad = memory(
+            "Find a toy in the bedroom then get it",
+            "Find a food in the living room then get it",
+            vec![bad_seg],
+        );
+        m_bad.curate = true;
+        assert!(bind(&mut m_bad, &state).await.is_err());
+
+        // Curated recovery serves after a failed pick at the dishwasher.
+        let rec_seg = Segment {
+            reply: json!({"rtdl": {"op": "sequence", "children": [
+                {"op": "do", "cap": "robonix/system/scene/goal_near", "args": {"object_id": "scene.object.0271"}, "bind": "g"},
+                {"op": "do", "cap": "robonix/skill/navigation/navigate", "args": {"goal": {"var": "g", "path": ["goal"]}}},
+                {"op": "do", "cap": "robonix/skill/manipulation/pick", "args": {"object": "bowl"}},
+            ]}}).to_string(),
+            op_ids: vec!["r-1".into(), "r-2".into(), "r-3".into()],
+            contracts: vec![
+                "robonix/system/scene/goal_near".into(),
+                "robonix/skill/navigation/navigate".into(),
+                "robonix/skill/manipulation/pick".into(),
+            ],
+            signature: vec!["ok".into(), "ok".into(), "ok".into()],
+            labels: HashMap::from([("scene.object.0271".into(), "bowl".into())]),
+            ..Default::default()
+        };
+        let mut m_rec = memory(
+            "Take a bowl from the dishwasher and place it on the shelf",
+            "Take a bowl from the dishwasher and place it on the laundry trash bin",
+            vec![],
+        );
+        m_rec.curate = true;
+        m_rec.use_recovery = true;
+        m_rec.recoveries.push(Recovery {
+            failed_contract: "pick".into(),
+            place: "dishwasher".into(),
+            command: "Take a bowl from the dishwasher and place it on the shelf".into(),
+            segment: rec_seg,
+            when: 10.0,
+        });
+        m_rec.run.push(Segment {
+            contracts: vec!["robonix/skill/manipulation/pick".into()],
+            signature: vec!["failed".into()],
+            ..Default::default()
+        });
+        let served = m_rec.next(&state, 1).await.unwrap();
+        assert_eq!(crate::speculation::do_nodes(&served["rtdl"]).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn prefetch_harvests_precomputed_choices_without_blocking() {
+        let mut m = memory(
+            "Find a cup in the kitchen",
+            "Find a cup in the kitchen",
+            vec![],
+        );
+        m.overlap = true;
+        m.prefetch = Some(tokio::spawn(async {
+            HashMap::from([(1usize, Some("Take: goal_near navigate pick".to_string()))])
+        }));
+        tokio::task::yield_now().await;
+        m.drain_prefetch().await;
+        assert_eq!(
+            m.chosen.get(&1),
+            Some(&Some("Take: goal_near navigate pick".to_string()))
+        );
+        assert!(m.prefetch.is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_backed_category_binding_resolves_without_t1() {
+        let seg = Segment {
+            reply: json!({"content": "", "rtdl": {"op": "sequence", "children": [
+                {"op": "do", "cap": "robonix/system/scene/find", "args": {"label": "cup", "region": "kitchen"}},
+                {"op": "do", "cap": "robonix/skill/manipulation/pick", "args": {"object": "cup"}},
+            ]}}).to_string(),
+            contracts: vec!["robonix/system/scene/find".into(), "robonix/skill/manipulation/pick".into()],
+            signature: vec!["ok".into(), "ok".into()],
+            places: HashMap::from([("kitchen".into(), (1.0, -5.0)), ("living room".into(), (-3.0, -4.0))]),
+            ..Default::default()
+        };
+        let mut m = memory(
+            "Find a cup in the kitchen then take it",
+            "Find a food in the living room then take it",
+            vec![seg],
+        );
+        m.curate = true;
+        m.state_gate = true;
+        m.lessons.push(Lesson {
+            scope: "object".into(),
+            key: "food".into(),
+            rule: "In the living room, search for cornflakes as a concrete food label.".into(),
+            when: 10.0,
+        });
+        let state = json!({
+            "places": [
+                {"name": "kitchen", "goal": {"pose": {"position": {"x": 1.0, "y": -5.0}}}},
+                {"name": "living room", "goal": {"pose": {"position": {"x": -3.0, "y": -4.0}}}}
+            ],
+            "objects": {
+                "living room": [
+                    {"id": "scene.object.10", "label": "cornflakes", "restored": true},
+                    {"id": "scene.object.11", "label": "instant_noodles", "restored": true}
+                ]
+            }
+        });
+        let (served, _) = bind(&mut m, &state).await.unwrap();
+        assert_eq!(at(&served, 0)["label"], "cornflakes");
+        assert_eq!(at(&served, 1)["object"], "cornflakes");
     }
 }

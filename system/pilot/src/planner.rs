@@ -2057,6 +2057,14 @@ pub async fn run_turn(
         } else {
             map_regions.as_str()
         };
+        let lessons_block = if round == 0 {
+            task_memory
+                .as_ref()
+                .map(|m| m.lessons_section(&state))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         // Current observations follow history, in a fixed order.
         let live_sections = [
             ("capability_catalog", catalog_update.as_str()),
@@ -2067,6 +2075,7 @@ pub async fn run_turn(
             ("executor_state", executor_active_block.as_str()),
             ("embodiment_live", embodiment_block.as_str()),
             ("environment_live", environment_block.as_str()),
+            ("memory_lessons", lessons_block.as_str()),
         ];
         let runtime_context = render_context_sections(&live_sections);
         if requests >= max_rounds {
@@ -2109,9 +2118,14 @@ pub async fn run_turn(
             )
         };
         // A kept run's next reply stands in for this round's request, checked
-        // step by step against Scene.
+        // step by step against Scene. When `memory_after_d3` is enabled and a
+        // D3 prepared reply is pending (Tree 1+), D3 resolves first and memory
+        // runs only if D3 misses or fails.
+        let memory_after_d3 = task_memory.as_ref().is_some_and(|m| m.after_d3());
+        let defer_memory_to_after_d3 = memory_after_d3 && pending.is_some();
         let mut memory_reply: Option<(String, Option<String>)> = None;
-        if let Some(memory) = task_memory.as_mut()
+        if !defer_memory_to_after_d3
+            && let Some(memory) = task_memory.as_mut()
             && forest.trees.is_empty()
             && forest.kill_pending.is_empty()
         {
@@ -2308,6 +2322,19 @@ pub async fn run_turn(
                 Err(reason) => spec.discard(&reason),
             }
         }
+        if defer_memory_to_after_d3 {
+            if prepared.is_some() {
+                if let Some(memory) = task_memory.as_mut() {
+                    memory.try_harvest_prefetch();
+                }
+            } else if let Some(memory) = task_memory.as_mut()
+                && forest.trees.is_empty()
+                && forest.kill_pending.is_empty()
+            {
+                let scene = state_context::SceneProviders::among(&cap_list);
+                memory_reply = memory.reply(&state, tasks, executor, scene.as_ref()).await;
+            }
+        }
         if let Some((reply, note)) = memory_reply.take() {
             let outputs = task_memory
                 .as_ref()
@@ -2315,6 +2342,7 @@ pub async fn run_turn(
                 .unwrap_or_default();
             prepared = Some((reply, outputs));
             cut_note = note;
+            request = None;
         }
         // This round waits for its own request: the robot may head for where
         // the next step goes meanwhile.
@@ -2813,6 +2841,9 @@ pub async fn run_turn(
             && !is_control_only(&graph)
         {
             memory.dispatched(&graph, parser.text(), &state);
+            if plan_open && forest.trees.len() == 1 {
+                memory.start_prefetch(&state);
+            }
         }
         // Only while one tree runs is its report sure to start the next round.
         if speculate
@@ -2851,10 +2882,17 @@ pub async fn run_turn(
                         graph: executor.graph.clone(),
                     };
                     // Where memory serves the next tree but not the clause after
-                    // it, the reply for that clause is asked for now.
-                    let foresight = task_memory.as_ref().and_then(|m| m.foresee(&state));
-                    let memory_follows = foresight.is_some()
-                        || task_memory.as_ref().is_some_and(|m| m.expects_more());
+                    // it, the reply for that clause is asked for now. When
+                    // `memory_after_d3` is enabled, D3 always prepares the exact
+                    // next tree (and keeps `decide_early` active).
+                    let (foresight, memory_follows) = if memory_after_d3 {
+                        (None, false)
+                    } else {
+                        let foresight = task_memory.as_ref().and_then(|m| m.foresee(&state));
+                        let memory_follows = foresight.is_some()
+                            || task_memory.as_ref().is_some_and(|m| m.expects_more());
+                        (foresight, memory_follows)
+                    };
                     Speculation::start(
                         vlm,
                         &graph,
@@ -2875,7 +2913,7 @@ pub async fn run_turn(
     }
 
     if let Some(memory) = task_memory.take() {
-        memory.finish(tasks);
+        memory.finish(tasks, Some(vlm.clone()));
     }
 
     // ── 8. Mark turn complete ─────────────────────────────────────────────────
