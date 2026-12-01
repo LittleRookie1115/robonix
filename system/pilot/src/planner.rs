@@ -2857,6 +2857,18 @@ pub async fn run_turn(
             // What a used reply prepared ahead for this tree stands as it is if it
             // covers the tree's success; otherwise the other outcomes are asked for now.
             let adopted = ahead.and_then(|ahead: Speculation| ahead.adopt(&graph, seen));
+            let memory_guidance = if inline_next {
+                None
+            } else {
+                task_memory
+                    .as_ref()
+                    .and_then(|m| m.d3_guidance(&graph, &state))
+            };
+            let needs_risky_failure = adopted.as_ref().is_some_and(|a| {
+                memory_guidance
+                    .as_ref()
+                    .is_some_and(|g| a.missing_risky_failure(g))
+            });
             speculation = match adopted {
                 _ if inline_next => next.as_ref().and_then(|next| {
                     Speculation::inline(
@@ -2868,7 +2880,7 @@ pub async fn run_turn(
                         dispatched,
                     )
                 }),
-                Some(adopted) if adopted.awaits_success() => Some(adopted),
+                Some(adopted) if adopted.awaits_success() && !needs_risky_failure => Some(adopted),
                 adopted => {
                     let mut context = history.clone();
                     let board = tasks.board();
@@ -2906,6 +2918,7 @@ pub async fn run_turn(
                         dispatched,
                         memory_follows,
                         foresight,
+                        memory_guidance,
                     )
                 }
             };

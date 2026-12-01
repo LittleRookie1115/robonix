@@ -622,6 +622,23 @@ impl Branch {
     }
 }
 
+/// Task-memory guidance that strengthens D3 speculative branch budgeting,
+/// hypothesis prompts (success and failure/stop), and `{"choose": ...}` resolution.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct D3MemoryGuidance {
+    /// Per-op_id failure-rate floor derived from `(contract, place)` memory risk.
+    pub(crate) op_failure_floors: HashMap<String, f64>,
+    /// Read-set stop-rate floor for this tree's rooms/places.
+    pub(crate) stop_rate_floor: f64,
+    /// Compact hint appended to `Outcome::Succeeded` D3 hypothesis user message.
+    pub(crate) success_hint: Option<String>,
+    /// Compact hint appended to `Outcome::Failed(_)` / `Outcome::Stopped` messages.
+    pub(crate) failure_hint: Option<String>,
+    /// Verified concrete labels per normalized category word (e.g. `"food" -> "cornflakes"`)
+    /// for narrowing multi-sibling `{"choose": ...}` queries while still verifying via T1.
+    pub(crate) category_priors: HashMap<String, String>,
+}
+
 /// Replies prepared for the planning round that one running tree's report will start.
 pub(crate) struct Speculation {
     /// The tree the replies were written for.
@@ -704,6 +721,8 @@ pub(crate) struct Speculation {
     /// Whether the success reply turned out unusable when taken out to decide
     /// on early, so it is not tried again for this tree.
     early_off: bool,
+    /// Verified concrete category priors from task memory for narrowing `{"choose": ...}`.
+    category_priors: Arc<HashMap<String, String>>,
 }
 
 /// The success reply decided on before its tree ended.
@@ -824,12 +843,14 @@ fn failures_to_prepare(
     plan: &Plan,
     steps: &[(u32, String)],
     budget: bool,
+    op_floors: &HashMap<String, f64>,
 ) -> Vec<(String, f64)> {
     let mut failures: Vec<(String, f64)> = steps
         .iter()
         .map(|(index, op_id)| {
             let call = plan.nodes[*index as usize].call.as_ref();
-            let rate = call.map_or(1.0, |call| timings.experience.failure_rate(&called(call)));
+            let global = call.map_or(1.0, |call| timings.experience.failure_rate(&called(call)));
+            let rate = global.max(op_floors.get(op_id).copied().unwrap_or(0.0));
             (op_id.clone(), rate)
         })
         .filter(|(_, rate)| !budget || *rate >= MIN_FAILURE_RATE)
@@ -998,6 +1019,7 @@ impl Speculation {
         dispatched: Option<Instant>,
         memory_follows: bool,
         foresight: Option<crate::task_memory::Foresight>,
+        memory_guidance: Option<D3MemoryGuidance>,
     ) -> Option<Self> {
         // A streamed tree's first step went out before its reply ended.
         let dispatched = dispatched.unwrap_or_else(Instant::now);
@@ -1069,9 +1091,16 @@ impl Speculation {
                 });
             }
         }
+        let guidance = memory_guidance.unwrap_or_default();
         let steps = steps_in_order(plan);
         let budget = context["branch_budget"].as_bool().unwrap_or(true);
-        let failures = failures_to_prepare(&timings(), plan, &steps, budget);
+        let failures = failures_to_prepare(
+            &timings(),
+            plan,
+            &steps,
+            budget,
+            &guidance.op_failure_floors,
+        );
         let listed = context["read_only"].as_array();
         let contracts = listed.into_iter().flatten().filter_map(Value::as_str);
         let reads: Arc<HashSet<String>> =
@@ -1085,7 +1114,10 @@ impl Speculation {
         // stopped a tree it watched; only a tree with a step beyond reads is watched.
         let acts = calls(plan)
             .any(|(_, call)| !reads.contains(&crate::discovery::llm_name(&call.contract_id)));
-        let stop_rate = timings().experience.stop_rate();
+        let stop_rate = timings()
+            .experience
+            .stop_rate()
+            .max(guidance.stop_rate_floor);
         let stop_replies = read_set && context["stop_replies"].as_bool().unwrap_or(true);
         let stops = stop_replies && (!budget || stop_rate >= MIN_FAILURE_RATE);
         if stops && acts {
@@ -1119,7 +1151,13 @@ impl Speculation {
                     .iter()
                     .filter_map(|(index, op_id)| {
                         let call = plan.nodes[*index as usize].call.as_ref()?;
-                        let rate = timings.experience.failure_rate(&called(call));
+                        let rate = timings.experience.failure_rate(&called(call)).max(
+                            guidance
+                                .op_failure_floors
+                                .get(op_id)
+                                .copied()
+                                .unwrap_or(0.0),
+                        );
                         let failed = reached * rate;
                         reached *= 1.0 - rate;
                         Some((Outcome::Failed(op_id.clone()), failed))
@@ -1259,6 +1297,20 @@ impl Speculation {
                     asked.push_str("\n\n");
                     asked.push_str(&foresight.note);
                 }
+                match &outcome {
+                    Outcome::Succeeded => {
+                        if let Some(hint) = &guidance.success_hint {
+                            asked.push_str("\n\n");
+                            asked.push_str(hint);
+                        }
+                    }
+                    Outcome::Failed(_) | Outcome::Stopped => {
+                        if let Some(hint) = &guidance.failure_hint {
+                            asked.push_str("\n\n");
+                            asked.push_str(hint);
+                        }
+                    }
+                }
                 messages.push(Message::user(&asked));
                 // Failures are rare, so only the success path is prepared further
                 // along, unless a failure's or stop's reply may be too: one tree,
@@ -1321,6 +1373,13 @@ impl Speculation {
                     "left": left.as_millis() as u64, "own": own.as_millis() as u64,
                     "write": write.as_millis() as u64,
                 })),
+                "memory_guidance": {
+                    "op_floors": guidance.op_failure_floors.len(),
+                    "stop_floor": guidance.stop_rate_floor,
+                    "has_success_hint": guidance.success_hint.is_some(),
+                    "has_failure_hint": guidance.failure_hint.is_some(),
+                    "category_priors": guidance.category_priors.len(),
+                },
             })
         );
         branches.extend(held);
@@ -1355,6 +1414,7 @@ impl Speculation {
             succeeded: HashMap::new(),
             early_taken: false,
             early_off: false,
+            category_priors: Arc::new(guidance.category_priors),
         })
     }
 
@@ -1438,6 +1498,7 @@ impl Speculation {
             succeeded: HashMap::new(),
             early_taken: false,
             early_off: false,
+            category_priors: std::sync::Arc::new(HashMap::new()),
         })
     }
 
@@ -1487,6 +1548,18 @@ impl Speculation {
     pub(crate) fn awaits_success(&self) -> bool {
         let mut outcomes = self.branches.iter().map(|branch| &branch.outcome);
         outcomes.any(|outcome| *outcome == Outcome::Succeeded)
+    }
+
+    /// Whether `guidance` flags a speculable high-risk failure step in this tree
+    /// that an adopted lookahead speculation has not prepared yet.
+    pub(crate) fn missing_risky_failure(&self, guidance: &D3MemoryGuidance) -> bool {
+        guidance.op_failure_floors.keys().any(|op_id| {
+            self.steps.iter().any(|(_, step_op)| step_op == op_id)
+                && !self
+                    .branches
+                    .iter()
+                    .any(|b| matches!(&b.outcome, Outcome::Failed(f) if f == op_id))
+        })
     }
 
     /// Meet the tree a speculation prepared ahead was written for. `None` if
@@ -1554,8 +1627,12 @@ impl Speculation {
     /// asked before the tree ends: once the decision model has picked that
     /// reply's situation.
     pub(crate) fn early_check(&mut self) -> Option<EarlyCheck> {
-        let (plan_id, task, tau_choice) =
-            (self.plan_id.clone(), self.task.clone(), self.tau_choice);
+        let (plan_id, task, tau_choice, category_priors) = (
+            self.plan_id.clone(),
+            self.task.clone(),
+            self.tau_choice,
+            self.category_priors.clone(),
+        );
         let early = self.early.as_mut()?;
         let then = early.then.clone();
         let Some(Ok((_, reply))) = early.answer() else {
@@ -1567,6 +1644,7 @@ impl Speculation {
             tau_choice,
             reply: reply.clone(),
             then,
+            category_priors,
         })
     }
 
@@ -1904,7 +1982,14 @@ impl Speculation {
             Some(checked) => checked.answers?,
             None => {
                 let asker = (self.plan_id.as_str(), self.task.as_str(), self.tau_choice);
-                check(asker, &envelope["rtdl"], then, objects).await?
+                check(
+                    asker,
+                    &envelope["rtdl"],
+                    then,
+                    objects,
+                    &self.category_priors,
+                )
+                .await?
             }
         };
         let reply = match picks.is_empty() {
@@ -2095,12 +2180,64 @@ async fn pick_reply(
 /// For each of `wanted`, what a `{"choose": ...}` in a reply asks for, the id
 /// of the object in `objects`, Scene's current list by region, that the
 /// decision model picks; otherwise why the reply cannot be used.
+/// When `want` names a category that task memory has verified to a concrete
+/// Scene label (e.g. `"food" -> "cornflakes"`), narrow `criteria` to the best
+/// matching candidate in `listed` plus `"none"` so T1 still validates the match
+/// without splitting probability mass across competing category siblings.
+fn narrow_choose_criteria(
+    want: &str,
+    listed: &[(String, String)],
+    priors: &HashMap<String, String>,
+) -> Option<serde_json::Map<String, Value>> {
+    if priors.is_empty() || listed.len() <= 1 {
+        return None;
+    }
+    let want_words = words(want);
+    let mut pref_label: Option<&str> = None;
+    for (cat, concrete) in priors {
+        let cat_words = words(cat);
+        if !cat_words.is_empty() && cat_words.is_subset(&want_words) {
+            pref_label = Some(concrete.as_str());
+            break;
+        }
+    }
+    let pref = pref_label?;
+    let pref_words = words(pref);
+    let mut fresh_idx = None;
+    let mut any_idx = None;
+    for (idx, (_, listing)) in listed.iter().enumerate() {
+        let label = listing.split(" in ").next().unwrap_or(listing);
+        if words(label) == pref_words {
+            any_idx = Some(idx);
+            if !listing.contains("(on the saved map, not seen since)") {
+                fresh_idx = Some(idx);
+            }
+        }
+    }
+    let chosen_idx = fresh_idx.or(any_idx)?;
+    let mut narrowed = serde_json::Map::new();
+    narrowed.insert(chosen_idx.to_string(), listed[chosen_idx].1.clone().into());
+    narrowed.insert("none".into(), NONE_FITS.into());
+    Some(narrowed)
+}
+
 pub(crate) async fn choose_objects(
     plan_id: &str,
     task: &str,
     tau: f64,
     wanted: &[String],
     objects: &Value,
+) -> Result<HashMap<String, String>, String> {
+    choose_objects_with_priors(plan_id, task, tau, wanted, objects, &HashMap::new()).await
+}
+
+async fn choose_objects_with_priors(
+    plan_id: &str,
+    task: &str,
+    tau: f64,
+    wanted: &[String],
+    objects: &Value,
+    priors: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, String> {
     if DECISION_MODEL.is_none() {
         return Err("no decision model to choose an object".into());
@@ -2132,8 +2269,10 @@ pub(crate) async fn choose_objects(
     criteria.insert("none".into(), NONE_FITS.into());
     let mut picks = HashMap::new();
     for want in wanted {
+        let used_criteria =
+            narrow_choose_criteria(want, &listed, priors).unwrap_or_else(|| criteria.clone());
         let state = json!({"task": task, "looking_for": want});
-        let question = json!({"type": "choice", "instructions": CHOOSE, "criteria": criteria});
+        let question = json!({"type": "choice", "instructions": CHOOSE, "criteria": used_criteria});
         let pick = decide(plan_id, state, question, |_| tau).await?;
         let (id, _) = pick
             .parse::<usize>()
@@ -2207,12 +2346,13 @@ async fn check(
     rtdl: &Value,
     then: &Value,
     objects: &Value,
+    priors: &HashMap<String, String>,
 ) -> Result<(HashMap<String, String>, Vec<String>), String> {
     let mut wanted = Vec::new();
     to_choose(rtdl, &mut wanted);
     let picks = match wanted.is_empty() {
         true => HashMap::new(),
-        false => choose_objects(plan_id, task, tau, &wanted, objects).await?,
+        false => choose_objects_with_priors(plan_id, task, tau, &wanted, objects, priors).await?,
     };
     let mut tree = rtdl.clone();
     fill(&mut tree, &picks);
@@ -2242,6 +2382,8 @@ pub(crate) struct EarlyCheck {
     reply: String,
     /// The objects Scene listed when the reply was written.
     then: Arc<Value>,
+    /// Verified concrete category priors from task memory.
+    category_priors: Arc<HashMap<String, String>>,
 }
 
 impl EarlyCheck {
@@ -2252,7 +2394,14 @@ impl EarlyCheck {
         let asker = (self.plan_id.as_str(), self.task.as_str(), self.tau_choice);
         Ok(Checked {
             reply: self.reply.clone(),
-            answers: check(asker, &envelope["rtdl"], &self.then, objects).await,
+            answers: check(
+                asker,
+                &envelope["rtdl"],
+                &self.then,
+                objects,
+                &self.category_priors,
+            )
+            .await,
         })
     }
 }
@@ -3649,6 +3798,7 @@ mod tests {
             succeeded: HashMap::new(),
             early_taken: false,
             early_off: false,
+            category_priors: std::sync::Arc::new(HashMap::new()),
         }
     }
 
@@ -4620,7 +4770,7 @@ mod tests {
             }
         }
         let picked = |budget| -> Vec<String> {
-            super::failures_to_prepare(&timings, &plan, &steps, budget)
+            super::failures_to_prepare(&timings, &plan, &steps, budget, &HashMap::new())
                 .into_iter()
                 .map(|(op_id, _)| op_id)
                 .collect()
@@ -5069,5 +5219,84 @@ mod tests {
         // The tests run with no decision model, which alone can pick a situation.
         let next = serde_json::json!([{"when": "", "reply": {"content": ""}}]);
         assert!(Speculation::inline(&plan, &task, 1, &next, Default::default(), None).is_none());
+    }
+
+    #[test]
+    fn memory_risk_floor_promotes_low_global_failure_step_into_d3_budget() {
+        let mut timings = super::Timings::default();
+        for _ in 0..20 {
+            timings.experience.finished("x.manipulation_place", false);
+        }
+        assert!(timings.experience.failure_rate("x.manipulation_place") < super::MIN_FAILURE_RATE);
+        let plan = Plan {
+            plan_id: "p1".into(),
+            nodes: vec![RtdlNode {
+                node_kind: RTDL_DO,
+                op_id: "op-place".into(),
+                description: "place on cooking table".into(),
+                call: Some(CapabilityCall {
+                    provider_id: "x".into(),
+                    contract_id: "robonix/skill/manipulation/place".into(),
+                    args_json: r#"{"target":"cooking table"}"#.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let steps = super::steps_in_order(&plan);
+        assert!(
+            super::failures_to_prepare(&timings, &plan, &steps, true, &HashMap::new()).is_empty(),
+            "without memory floor, place should be below budget threshold"
+        );
+        let floors = HashMap::from([("op-place".to_string(), 0.375)]);
+        let boosted = super::failures_to_prepare(&timings, &plan, &steps, true, &floors);
+        assert_eq!(boosted.len(), 1);
+        assert_eq!(boosted[0].0, "op-place");
+        assert!((boosted[0].1 - 0.375).abs() < 1e-6);
+    }
+
+    #[test]
+    fn narrow_choose_criteria_disambiguates_category_siblings() {
+        let listed = vec![
+            (
+                "id0".into(),
+                "tv stand in living room (on the saved map, not seen since)".into(),
+            ),
+            (
+                "id1".into(),
+                "cornflakes in living room (on the saved map, not seen since)".into(),
+            ),
+            ("id2".into(), "instant_noodles in living room".into()),
+            ("id3".into(), "cornflakes in living room".into()),
+        ];
+        let priors = HashMap::from([("food".to_string(), "cornflakes".to_string())]);
+        let narrowed =
+            super::narrow_choose_criteria("a food item in the living room", &listed, &priors)
+                .expect("should narrow to freshly seen cornflakes");
+        assert_eq!(narrowed.len(), 2);
+        assert!(
+            narrowed.contains_key("3"),
+            "prefers freshly seen index 3 over restored index 1"
+        );
+        assert!(narrowed.contains_key("none"));
+
+        let unrelated = super::narrow_choose_criteria("a drink in the kitchen", &listed, &priors);
+        assert!(unrelated.is_none());
+    }
+
+    #[tokio::test]
+    async fn adopted_speculation_detects_missing_risky_failure_branch() {
+        let mut spec = three_steps();
+        spec.branches
+            .retain(|b| matches!(b.outcome, Outcome::Succeeded | Outcome::Stopped));
+        let mut g = super::D3MemoryGuidance::default();
+        assert!(!spec.missing_risky_failure(&g));
+        // p-2 is in spec.steps (1..=3 -> p-1, p-2, p-3)
+        g.op_failure_floors.insert("p-2".into(), 0.5);
+        assert!(spec.missing_risky_failure(&g));
+        // three_steps() includes Failed("p-2"), so nothing is missing there.
+        let with_fail = three_steps();
+        assert!(!with_fail.missing_risky_failure(&g));
     }
 }

@@ -223,6 +223,23 @@ struct Store {
     /// Verified failure-recovery segments from post-task curation.
     #[serde(default)]
     recoveries: Vec<Recovery>,
+    /// Per-(contract, place) execution failure/stop counters for D3 branch risk budgeting.
+    #[serde(default)]
+    step_risks: Vec<RiskStat>,
+}
+
+/// Per-(contract, place) failure or read-set stop statistics stored across turns
+/// so D3 can boost branch budget for locally risky actions (e.g. `place` on a full table).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+struct RiskStat {
+    /// Short capability name (`"place"`, `"pick"`, `"navigate"`, `"goal_near"`, or `"stop"`).
+    contract: String,
+    /// Normalized target placement, room, or object name.
+    place: String,
+    /// Number of failed (or stopped) attempts observed.
+    failures: u32,
+    /// Total attempts observed.
+    total: u32,
 }
 
 /// A served clause program whose steps failed.
@@ -440,6 +457,18 @@ pub(crate) struct TaskMemory {
     lessons: Vec<Lesson>,
     /// Curated failure recoveries loaded from the store.
     recoveries: Vec<Recovery>,
+    /// Skip memory/recovery fallback right after a tree that had physical `failed`/`canceled` steps.
+    skip_after_fail: bool,
+    /// Feed per-(contract, place) memory risk into D3 failure/stop branch budgeting.
+    d3_risk: bool,
+    /// Append compact memory hints to D3 success and failure/stop hypothesis prompts.
+    d3_hints: bool,
+    /// Pass verified concrete category priors from memory to D3's `choose_objects`.
+    d3_choose: bool,
+    /// Per-(contract, place) failure/stop stats loaded from the store.
+    step_risks: Vec<RiskStat>,
+    /// Normalized places where served clause programs previously failed.
+    failed_places: HashSet<String>,
 }
 
 fn log(event: Value) {
@@ -478,8 +507,19 @@ impl TaskMemory {
         let use_recovery = context["memory_recovery"].as_bool().unwrap_or(false);
         let after_d3 = context["memory_after_d3"].as_bool().unwrap_or(false);
         let overlap = context["memory_overlap"].as_bool().unwrap_or(false);
+        let skip_after_fail = context["memory_skip_after_fail"].as_bool().unwrap_or(false);
+        let d3_risk = context["memory_d3_risk"].as_bool().unwrap_or(false);
+        let d3_hints = context["memory_d3_hints"].as_bool().unwrap_or(false);
+        let d3_choose = context["memory_d3_choose"].as_bool().unwrap_or(false);
         let lessons = store.lessons;
         let recoveries = store.recoveries;
+        let step_risks = store.step_risks;
+        let failed_places: HashSet<String> = store
+            .failed
+            .iter()
+            .map(|f| norm_label(&f.place))
+            .filter(|p| !p.is_empty())
+            .collect();
         let programs = programs(&all);
         let records = records(&programs, &store.failed);
         let mut aligned: Vec<(usize, Aligned)> = store
@@ -545,10 +585,25 @@ impl TaskMemory {
             prefetch: None,
             lessons,
             recoveries,
+            skip_after_fail,
+            d3_risk,
+            d3_hints,
+            d3_choose,
+            step_risks,
+            failed_places,
         })
     }
 
     /// Every step's output this turn, by op_id, for filling in references.
+    fn skip_after_fail_triggered(&self) -> bool {
+        self.skip_after_fail
+            && self.run.last().is_some_and(|seg| {
+                seg.signature
+                    .iter()
+                    .any(|s| s == "failed" || s == "canceled")
+            })
+    }
+
     pub(crate) fn outputs(&self) -> &HashMap<String, String> {
         &self.outputs
     }
@@ -888,6 +943,17 @@ impl TaskMemory {
     ) -> Option<(String, Option<String>)> {
         // A served reply may have closed the task: the rest is the planner's to say.
         if !tasks.is_open(&self.task_id) {
+            return None;
+        }
+        // Physical step failures or read-set stops indicate an unexpected world
+        // exception where replaying cached clauses/recoveries repeatedly fails
+        // (69% in memory-curate-formal); leave recovery to D3 or the slow planner.
+        if self.skip_after_fail_triggered() {
+            log(json!({
+                "what": "refuse",
+                "tree": self.run.len(),
+                "why": "previous tree failed or canceled; leaving recovery to D3/planner",
+            }));
             return None;
         }
         if self.overlap {
@@ -2075,7 +2141,7 @@ impl TaskMemory {
         state: &Value,
     ) -> Option<(String, String)> {
         let said = clauses::command_line(&self.command);
-        let room_objs = objects_in_named_rooms(said, &state["objects"]);
+        let room_objs = objects_in_target_rooms(said, state);
         if room_objs.is_empty() {
             return None;
         }
@@ -2439,6 +2505,278 @@ impl TaskMemory {
     /// If the immediately preceding tree ended with a `failed` step, try to
     /// serve a curated recovery segment matching `(failed_contract, place)`
     /// immediately (bypassing a slow-model failure-replan stall).
+    /// Build memory-driven guidance for D3 speculation (`Speculation::start`):
+    /// - `memory_d3_risk`: local `(contract, place)` failure & stop risk floors;
+    /// - `memory_d3_hints`: concrete entity/clause hints for success branches and
+    ///   curated failure/recovery strategy hints for failure/stop branches;
+    /// - `memory_d3_choose`: verified concrete category priors for `choose_objects`.
+    pub(crate) fn d3_guidance(
+        &self,
+        plan: &Plan,
+        state: &Value,
+    ) -> Option<crate::speculation::D3MemoryGuidance> {
+        if !self.d3_risk && !self.d3_hints && !self.d3_choose {
+            return None;
+        }
+        let said = clauses::command_line(&self.command);
+        let cmd_places = places_mentioned(said, state);
+        let mut g = crate::speculation::D3MemoryGuidance::default();
+
+        // 1. Per-(contract, place) risk floors for failure and read-set stop branches.
+        if self.d3_risk {
+            let places_map = self.places_now(state);
+            for node in &plan.nodes {
+                let Some(call) = node.call.as_ref() else {
+                    continue;
+                };
+                let short = short_contract(&call.contract_id);
+                if !matches!(short, "place" | "pick" | "navigate" | "goal_near") {
+                    continue;
+                }
+                let args: Value = serde_json::from_str(&call.args_json).unwrap_or_default();
+                let step_places = infer_step_places(short, &args, &places_map, &cmd_places);
+                let mut floor: f64 = 0.0;
+                for pl in &step_places {
+                    floor = floor.max(self.local_step_risk(short, pl));
+                }
+                if floor >= 0.10 {
+                    g.op_failure_floors.insert(node.op_id.clone(), floor);
+                }
+            }
+            for pl in &cmd_places {
+                let sr = self.local_step_risk("stop", pl);
+                if sr >= 0.10 {
+                    g.stop_rate_floor = g.stop_rate_floor.max(sr.min(0.8));
+                }
+                if self.recoveries.iter().any(|r| {
+                    r.failed_contract == "navigate" && norm_label(&r.place) == norm_label(pl)
+                }) {
+                    g.stop_rate_floor = g.stop_rate_floor.max(0.15);
+                }
+            }
+        }
+
+        // 2. Concrete category priors (shared by d3_choose and d3_hints).
+        let mut concrete_bindings: Vec<(String, String)> = Vec::new();
+        if self.d3_choose || self.d3_hints {
+            for &cat in CATEGORY_WORDS {
+                if contains_word(said, cat)
+                    && let Some((_, raw_label)) = self.known_concrete_for_category(cat, state)
+                {
+                    concrete_bindings.push((cat.to_string(), raw_label.clone()));
+                    if self.d3_choose {
+                        g.category_priors.insert(cat.to_string(), raw_label);
+                    }
+                }
+            }
+        }
+
+        // 3. Compact prompt hints for D3 success & failure/stop branches (prefix-cache safe).
+        if self.d3_hints {
+            // Success hint: verified concrete labels + proven continuation skeleton.
+            let mut s_parts: Vec<String> = Vec::new();
+            if !concrete_bindings.is_empty() {
+                let pairs: Vec<String> = concrete_bindings
+                    .iter()
+                    .map(|(cat, lbl)| format!("'{cat}' -> '{lbl}'"))
+                    .collect();
+                s_parts.push(format!(
+                    "Memory prior (verified in this arena): {}; prefer binding {{\"var\":\"<find_op>\",\"path\":[\"objects\",0,\"id\"]}} or the verified concrete label instead of replying NEEDS_RESULTS.",
+                    pairs.join(", ")
+                ));
+            }
+            if let Some(skel) = self.remaining_clause_skeleton(state) {
+                s_parts.push(format!("Proven clean continuation pattern: {skel}."));
+            }
+            if !s_parts.is_empty() {
+                let mut hint = s_parts.join(" ");
+                hint.truncate(380);
+                g.success_hint = Some(hint);
+            }
+
+            // Failure / stop hint: relevant curated lessons + strategy advice (no raw poses).
+            let mut f_parts: Vec<String> = Vec::new();
+            let lessons_blk = self.lessons_section(state);
+            if !lessons_blk.is_empty() {
+                let compact: Vec<&str> = lessons_blk.lines().take(2).collect();
+                if !compact.is_empty() {
+                    f_parts.push(compact.join(" "));
+                }
+            }
+            for rec in self.recoveries.iter().rev() {
+                let pl = norm_label(&rec.place);
+                if pl.is_empty() || cmd_places.iter().any(|cp| norm_label(cp) == pl) {
+                    let steps: Vec<&str> = rec
+                        .segment
+                        .contracts
+                        .iter()
+                        .map(|c| short_contract(c))
+                        .collect();
+                    if !steps.is_empty() {
+                        f_parts.push(format!(
+                            "Past recovery after {} failure near '{}': try {} using freshly computed goal_near rather than stale coordinates.",
+                            rec.failed_contract,
+                            rec.place,
+                            steps.join(" -> ")
+                        ));
+                        break;
+                    }
+                }
+            }
+            f_parts.push(
+                "Memory failure guidance: do NOT retry the exact same failed goal pose or stale object_id unchanged; re-query goal_near on a freshly observed object, try another viewpoint, or report inability and return if a target surface has no free space."
+                    .into(),
+            );
+            let mut f_hint = f_parts.join(" ");
+            f_hint.truncate(420);
+            g.failure_hint = Some(f_hint);
+        }
+
+        if g.op_failure_floors.is_empty()
+            && g.stop_rate_floor <= 0.0
+            && g.success_hint.is_none()
+            && g.failure_hint.is_none()
+            && g.category_priors.is_empty()
+        {
+            return None;
+        }
+        log(json!({
+            "what": "d3_guidance",
+            "tree": self.run.len(),
+            "op_floors": g.op_failure_floors,
+            "stop_floor": g.stop_rate_floor,
+            "category_priors": g.category_priors,
+            "has_success_hint": g.success_hint.is_some(),
+            "has_failure_hint": g.failure_hint.is_some(),
+        }));
+        Some(g)
+    }
+
+    /// Posterior failure/stop rate for `(contract, place)` from stored step risks,
+    /// recoveries, and failed clause records.
+    fn local_step_risk(&self, contract: &str, place: &str) -> f64 {
+        let np = norm_label(place);
+        if np.is_empty() {
+            return 0.0;
+        }
+        let mut best: f64 = 0.0;
+        for rs in &self.step_risks {
+            if rs.contract == contract && norm_label(&rs.place) == np && rs.failures >= 1 {
+                let post = (rs.failures as f64 + 0.5) / (rs.total as f64 + 2.0);
+                best = best.max(post);
+            }
+        }
+        if contract != "stop"
+            && self
+                .recoveries
+                .iter()
+                .any(|r| r.failed_contract == contract && norm_label(&r.place) == np)
+        {
+            best = best.max(0.35);
+        }
+        if matches!(contract, "pick" | "place" | "navigate") && self.failed_places.contains(&np) {
+            best = best.max(0.25);
+        }
+        best
+    }
+
+    /// Concise capability skeleton of the best verified clause program covering
+    /// the next remaining clause(s), for conditioning D3's success hypothesis.
+    fn remaining_clause_skeleton(&self, state: &Value) -> Option<String> {
+        if self.mode != Mode::Clauses || self.programs.is_empty() {
+            return None;
+        }
+        let clauses = clauses::split(&self.command);
+        let places = self.places_now(state);
+        let at = (0..clauses.len())
+            .find(|k| !self.served_clauses.contains(k))
+            .unwrap_or(clauses.len());
+        if at >= clauses.len() {
+            return None;
+        }
+        let (p, _) = self
+            .programs_for(&clauses, at, &places)
+            .into_iter()
+            .next()?;
+        let prog = &self.programs[p];
+        let mut caps: Vec<&str> = Vec::new();
+        for (seg_idx, step_idxs) in &prog.parts {
+            let seg = &self.kept[prog.episode].segments[*seg_idx];
+            for &si in step_idxs {
+                if let Some(c) = seg.contracts.get(si) {
+                    caps.push(short_contract(c));
+                }
+            }
+        }
+        if caps.is_empty() {
+            return None;
+        }
+        Some(caps.join(" -> "))
+    }
+
+    /// Collect per-(contract, place) execution outcomes from this turn so future
+    /// D3 calls know which local steps fail or trigger read-set stops.
+    fn collect_step_risks(&self) -> Vec<RiskStat> {
+        let said = clauses::command_line(&self.command);
+        let cmd_rooms: Vec<String> = self
+            .run
+            .iter()
+            .flat_map(|s| s.places.keys())
+            .filter(|pl| contains_word(said, pl))
+            .map(|pl| norm_label(pl))
+            .collect();
+        let mut agg: HashMap<(String, String), (u32, u32)> = HashMap::new();
+        for seg in &self.run {
+            if seg.signature.is_empty() {
+                continue;
+            }
+            let reply_val: Value = serde_json::from_str(&seg.reply).unwrap_or_default();
+            let dos = crate::speculation::do_nodes(&reply_val["rtdl"]);
+            let had_fail = seg.signature.iter().any(|s| s == "failed");
+            let had_cancel = seg.signature.iter().any(|s| s == "canceled");
+            let mut seg_places: HashSet<String> = HashSet::new();
+            for (i, (contract, sig)) in seg.contracts.iter().zip(&seg.signature).enumerate() {
+                if sig == "skipped" {
+                    continue;
+                }
+                let short = short_contract(contract);
+                if !matches!(short, "place" | "pick" | "navigate" | "goal_near") {
+                    continue;
+                }
+                let args = dos.get(i).map(|n| &n["args"]).unwrap_or(&Value::Null);
+                let step_pls = infer_step_places(short, args, &seg.places, &cmd_rooms);
+                let is_fail = sig == "failed";
+                for pl in step_pls {
+                    seg_places.insert(pl.clone());
+                    let entry = agg.entry((short.to_string(), pl)).or_insert((0, 0));
+                    if is_fail {
+                        entry.0 += 1;
+                    }
+                    entry.1 += 1;
+                }
+            }
+            // Record read-set stop outcome per room/place for trees that ran physical actions.
+            if !seg_places.is_empty() {
+                let stopped = !had_fail && had_cancel;
+                for pl in seg_places {
+                    let entry = agg.entry(("stop".to_string(), pl)).or_insert((0, 0));
+                    if stopped {
+                        entry.0 += 1;
+                    }
+                    entry.1 += 1;
+                }
+            }
+        }
+        agg.into_iter()
+            .map(|((contract, place), (failures, total))| RiskStat {
+                contract,
+                place,
+                failures,
+                total,
+            })
+            .collect()
+    }
+
     async fn next_recovery(&mut self, state: &Value) -> Option<Value> {
         let last = self.run.last()?;
         let failed_idx = last.signature.iter().position(|s| s == "failed")?;
@@ -2634,11 +2972,17 @@ impl TaskMemory {
         let shapes = json!(shapes);
         let store_path = path(self.mode);
 
+        let new_risks = if self.d3_risk {
+            self.collect_step_risks()
+        } else {
+            Vec::new()
+        };
         if self.curate {
-            if !failed.is_empty()
-                && let Err(why) = keep(&store_path, None, failed)
+            if (!failed.is_empty() || !new_risks.is_empty())
+                && let Err(why) =
+                    keep_with_risks(&store_path, None, failed, Vec::new(), Vec::new(), new_risks)
             {
-                warn!("[pilot/segue] task memory failures not saved: {why}");
+                warn!("[pilot/segue] task memory failures/risks not saved: {why}");
             }
             let all_reused = trees > 0 && reused == trees;
             let will_curate = done && complete && !all_reused && trees > 0;
@@ -3042,7 +3386,23 @@ fn keep_with_extras(
     lessons: Vec<Lesson>,
     recoveries: Vec<Recovery>,
 ) -> Result<bool, String> {
-    if episode.is_none() && failed.is_empty() && lessons.is_empty() && recoveries.is_empty() {
+    keep_with_risks(path, episode, failed, lessons, recoveries, Vec::new())
+}
+
+fn keep_with_risks(
+    path: &Path,
+    episode: Option<Episode>,
+    failed: Vec<Failed>,
+    lessons: Vec<Lesson>,
+    recoveries: Vec<Recovery>,
+    step_risks: Vec<RiskStat>,
+) -> Result<bool, String> {
+    if episode.is_none()
+        && failed.is_empty()
+        && lessons.is_empty()
+        && recoveries.is_empty()
+        && step_risks.is_empty()
+    {
         return Ok(false);
     }
     let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3063,6 +3423,7 @@ fn keep_with_extras(
     store.failed.extend(failed);
     curation::merge_lessons(&mut store.lessons, lessons);
     curation::merge_recoveries(&mut store.recoveries, recoveries);
+    merge_step_risks(&mut store.step_risks, step_risks);
     let over = store.episodes.len().saturating_sub(MAX_RUNS);
     store.episodes.drain(..over);
     let over = store.failed.len().saturating_sub(MAX_RUNS);
@@ -3096,6 +3457,151 @@ fn objects_in_named_rooms<'a>(command: &str, objects: &'a Value) -> Vec<&'a Valu
         .flat_map(|(_, arr)| arr.as_array().into_iter().flatten())
         .filter(|obj| obj["label"].as_str() != Some("person"))
         .collect()
+}
+
+fn objects_in_target_rooms<'a>(command: &str, state: &'a Value) -> Vec<&'a Value> {
+    let Some(map) = state["objects"].as_object() else {
+        return Vec::new();
+    };
+    let mut target_rooms: HashSet<String> = map
+        .keys()
+        .filter(|room| room.as_str() != "elsewhere" && contains_word(command, room))
+        .cloned()
+        .collect();
+    if let Some(rooms_of) = state["rooms_of"].as_object() {
+        for (place, room) in rooms_of {
+            if contains_word(command, place)
+                && let Some(r) = room.as_str()
+            {
+                target_rooms.insert(r.to_string());
+            }
+        }
+    }
+    let iter: Vec<(&String, &Value)> = if target_rooms.is_empty() {
+        map.iter().collect()
+    } else {
+        map.iter()
+            .filter(|(room, _)| target_rooms.contains(room.as_str()))
+            .collect()
+    };
+    iter.into_iter()
+        .flat_map(|(_, arr)| arr.as_array().into_iter().flatten())
+        .filter(|obj| obj["label"].as_str() != Some("person"))
+        .collect()
+}
+
+fn short_contract(contract: &str) -> &str {
+    contract.rsplit('/').next().unwrap_or(contract)
+}
+
+fn places_mentioned(command: &str, state: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_uniq = |s: &str| {
+        let n = norm_label(s);
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    if let Some(map) = state["objects"].as_object() {
+        for room in map.keys() {
+            if room != "elsewhere" && contains_word(command, room) {
+                push_uniq(room);
+            }
+        }
+    }
+    if let Some(rooms_of) = state["rooms_of"].as_object() {
+        for (place, room) in rooms_of {
+            if contains_word(command, place) {
+                push_uniq(place);
+                if let Some(r) = room.as_str() {
+                    push_uniq(r);
+                }
+            }
+        }
+    }
+    if let Some(places) = state["places"].as_object() {
+        for place in places.keys() {
+            if contains_word(command, place) {
+                push_uniq(place);
+            }
+        }
+    }
+    out
+}
+
+fn infer_step_places(
+    short: &str,
+    args: &Value,
+    places_map: &HashMap<String, Point>,
+    cmd_places: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_uniq = |s: &str| {
+        let n = norm_label(s);
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    if short == "place"
+        && let Some(target) = args["target"].as_str()
+    {
+        push_uniq(target);
+    }
+    if short == "pick"
+        && let Some(obj) = args["object"].as_str()
+    {
+        push_uniq(obj);
+    }
+    if short == "navigate"
+        && let Some(pos) = args["goal"]["pose"]["position"].as_object()
+        && let (Some(x), Some(y)) = (
+            pos.get("x").and_then(Value::as_f64),
+            pos.get("y").and_then(Value::as_f64),
+        )
+    {
+        let mut nearest: Option<(&str, f64)> = None;
+        for (name, &(px, py)) in places_map {
+            let d = (x - px).hypot(y - py);
+            if d <= 1.2 && nearest.is_none_or(|(_, best)| d < best) {
+                nearest = Some((name.as_str(), d));
+            }
+        }
+        if let Some((name, _)) = nearest {
+            push_uniq(name);
+        }
+    }
+    for cp in cmd_places {
+        push_uniq(cp);
+    }
+    out
+}
+
+fn merge_step_risks(existing: &mut Vec<RiskStat>, incoming: Vec<RiskStat>) {
+    for inc in incoming {
+        let np = norm_label(&inc.place);
+        if np.is_empty() || inc.total == 0 {
+            continue;
+        }
+        if let Some(slot) = existing
+            .iter_mut()
+            .find(|r| r.contract == inc.contract && norm_label(&r.place) == np)
+        {
+            slot.failures = slot.failures.saturating_add(inc.failures);
+            slot.total = slot.total.saturating_add(inc.total);
+        } else {
+            existing.push(RiskStat {
+                contract: inc.contract,
+                place: np,
+                failures: inc.failures,
+                total: inc.total,
+            });
+        }
+    }
+    const MAX_RISK_ENTRIES: usize = 200;
+    if existing.len() > MAX_RISK_ENTRIES {
+        let over = existing.len() - MAX_RISK_ENTRIES;
+        existing.drain(..over);
+    }
 }
 
 fn object_in_named_rooms(id: &str, command: &str, objects: &Value) -> bool {
@@ -4134,6 +4640,12 @@ mod tests {
             prefetch: None,
             lessons: Vec::new(),
             recoveries: Vec::new(),
+            skip_after_fail: false,
+            d3_risk: false,
+            d3_hints: false,
+            d3_choose: false,
+            step_risks: Vec::new(),
+            failed_places: HashSet::new(),
         }
     }
 
@@ -5877,6 +6389,12 @@ mod tests {
             prefetch: None,
             lessons: Vec::new(),
             recoveries: Vec::new(),
+            skip_after_fail: false,
+            d3_risk: false,
+            d3_hints: false,
+            d3_choose: false,
+            step_risks: Vec::new(),
+            failed_places: HashSet::new(),
         };
         let state = json!({
             "places": [
@@ -6064,5 +6582,202 @@ mod tests {
         let (served, _) = bind(&mut m, &state).await.unwrap();
         assert_eq!(at(&served, 0)["label"], "cornflakes");
         assert_eq!(at(&served, 1)["object"], "cornflakes");
+    }
+
+    #[test]
+    fn skip_after_fail_blocks_memory_after_failed_or_canceled_but_not_after_ok() {
+        let mut mem = TaskMemory {
+            mode: Mode::Clauses,
+            command: "Find a fabric in the laundry then take it and throw it in the trash".into(),
+            task_id: "T1".into(),
+            messages: 1,
+            tau: 0.72,
+            aligned: vec![],
+            run: vec![],
+            outputs: HashMap::new(),
+            labels_for: HashMap::new(),
+            bound: HashMap::new(),
+            kept: vec![],
+            programs: vec![],
+            records: HashMap::new(),
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: vec![],
+            serving: false,
+            served_whole: false,
+            stopped: None,
+            whole_stopped: None,
+            refused: HashSet::new(),
+            tried: HashSet::new(),
+            served_clauses: HashSet::new(),
+            in_clause: None,
+            serving_clauses: vec![],
+            began_at: None,
+            curate: true,
+            state_gate: true,
+            merge_clauses: true,
+            use_lessons: true,
+            use_recovery: true,
+            tried_recoveries: HashSet::new(),
+            after_d3: true,
+            overlap: true,
+            prefetch: None,
+            lessons: vec![],
+            recoveries: vec![],
+            skip_after_fail: true,
+            d3_risk: true,
+            d3_hints: true,
+            d3_choose: true,
+            step_risks: vec![],
+            failed_places: HashSet::new(),
+        };
+        // Tree 0 cold start: never skipped
+        assert!(!mem.skip_after_fail_triggered());
+        // After a clean ok tree: allowed
+        mem.run.push(Segment {
+            signature: vec!["ok".into(), "ok".into()],
+            ..Default::default()
+        });
+        assert!(!mem.skip_after_fail_triggered());
+        // After a failed tree: skipped
+        mem.run.push(Segment {
+            signature: vec!["ok".into(), "failed".into()],
+            ..Default::default()
+        });
+        assert!(mem.skip_after_fail_triggered());
+        // After a canceled (read_set stopped) tree: skipped
+        mem.run.last_mut().unwrap().signature = vec!["ok".into(), "canceled".into()];
+        assert!(mem.skip_after_fail_triggered());
+        // Disabled switch: never skipped
+        mem.skip_after_fail = false;
+        assert!(!mem.skip_after_fail_triggered());
+    }
+
+    #[test]
+    fn d3_guidance_emits_risk_floors_concrete_hints_and_category_priors_for_placement() {
+        let mut mem = TaskMemory {
+            mode: Mode::Clauses,
+            command: "Get a food from the coffee table and put it on the cooking table".into(),
+            task_id: "T1".into(),
+            messages: 1,
+            tau: 0.72,
+            aligned: vec![],
+            run: vec![],
+            outputs: HashMap::new(),
+            labels_for: HashMap::new(),
+            bound: HashMap::new(),
+            kept: vec![],
+            programs: vec![],
+            records: HashMap::new(),
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: vec![],
+            serving: false,
+            served_whole: false,
+            stopped: None,
+            whole_stopped: None,
+            refused: HashSet::new(),
+            tried: HashSet::new(),
+            served_clauses: HashSet::new(),
+            in_clause: None,
+            serving_clauses: vec![],
+            began_at: None,
+            curate: true,
+            state_gate: true,
+            merge_clauses: true,
+            use_lessons: true,
+            use_recovery: true,
+            tried_recoveries: HashSet::new(),
+            after_d3: true,
+            overlap: true,
+            prefetch: None,
+            lessons: vec![Lesson {
+                scope: "object".into(),
+                key: "food".into(),
+                rule: "Use cornflakes as concrete food search label in living room.".into(),
+                when: 1.0,
+            }],
+            recoveries: vec![],
+            skip_after_fail: true,
+            d3_risk: true,
+            d3_hints: true,
+            d3_choose: true,
+            step_risks: vec![
+                RiskStat {
+                    contract: "place".into(),
+                    place: "cooking table".into(),
+                    failures: 2,
+                    total: 2,
+                },
+                RiskStat {
+                    contract: "stop".into(),
+                    place: "living room".into(),
+                    failures: 1,
+                    total: 3,
+                },
+            ],
+            failed_places: HashSet::new(),
+        };
+        let state = json!({
+            "objects": {
+                "living room": [
+                    {"id": "scene.object.0090", "label": "cornflakes", "restored": false},
+                    {"id": "scene.object.0192", "label": "instant_noodles", "restored": false}
+                ]
+            },
+            "rooms_of": {"coffee table": "living room", "cooking table": "kitchen"},
+            "places": {"coffee table": [-2.32, -6.66], "cooking table": [0.27, -6.64]}
+        });
+        let plan = Plan {
+            plan_id: "p1".into(),
+            nodes: vec![RtdlNode {
+                node_kind: RTDL_DO,
+                op_id: "op-place".into(),
+                description: "place on cooking table".into(),
+                call: Some(CapabilityCall {
+                    contract_id: "robonix/skill/manipulation/place".into(),
+                    args_json: r#"{"target":"cooking table"}"#.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let g = mem.d3_guidance(&plan, &state).expect("guidance emitted");
+        let place_floor = g.op_failure_floors.get("op-place").copied().unwrap_or(0.0);
+        assert!(
+            place_floor >= 0.6,
+            "expected high cooking table risk, got {place_floor}"
+        );
+        assert!(
+            g.stop_rate_floor >= 0.25,
+            "expected living room stop risk, got {}",
+            g.stop_rate_floor
+        );
+        assert_eq!(
+            g.category_priors.get("food").map(String::as_str),
+            Some("cornflakes")
+        );
+        let sh = g.success_hint.as_deref().unwrap_or("");
+        assert!(
+            sh.contains("cornflakes"),
+            "success_hint should name cornflakes: {sh}"
+        );
+        assert!(g.failure_hint.is_some(), "failure_hint should be populated");
+        merge_step_risks(
+            &mut mem.step_risks,
+            vec![RiskStat {
+                contract: "place".into(),
+                place: "cooking table".into(),
+                failures: 1,
+                total: 1,
+            }],
+        );
+        let updated = mem
+            .step_risks
+            .iter()
+            .find(|r| r.contract == "place" && r.place == "cooking table")
+            .unwrap();
+        assert_eq!((updated.failures, updated.total), (3, 3));
     }
 }
