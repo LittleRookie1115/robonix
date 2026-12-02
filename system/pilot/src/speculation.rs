@@ -481,28 +481,46 @@ impl DecisionModel {
         let mut first = Box::pin(self.post(&body));
         let racing = match tokio::time::timeout(HEDGE, &mut first).await {
             Ok(Ok(answer)) => return Ok(answer),
-            Ok(Err(_)) => vec![Box::pin(self.post(&body))],
+            Ok(Err(_)) => {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                vec![Box::pin(self.post(&body))]
+            }
             Err(_) => vec![first, Box::pin(self.post(&body))],
         };
         let (answer, _) = futures_util::future::select_ok(racing).await?;
         Ok(answer)
     }
 
-    /// One request for the question in `body`.
+    /// One request for the question in `body`. Retries once after a short delay
+    /// on immediate transport/connect errors (e.g. stale keep-alive socket),
+    /// never retrying timeouts or HTTP error responses.
     async fn post(&self, body: &Value) -> Result<Value> {
-        // The planning request runs alongside the question, so a late answer
-        // costs nothing; past this, that request has usually answered first.
-        let mut request = self
-            .http
-            .post(&self.url)
-            .timeout(Duration::from_secs(5))
-            .json(body);
-        if let Some(key) = &self.key {
-            request = request.bearer_auth(key);
-        }
-        let mut answer: Value = request.send().await?.error_for_status()?.json().await?;
+        let build = || {
+            let mut request = self
+                .http
+                .post(&self.url)
+                .timeout(Duration::from_secs(5))
+                .json(body);
+            if let Some(key) = &self.key {
+                request = request.bearer_auth(key);
+            }
+            request
+        };
+        let response = match build().send().await {
+            Ok(resp) => resp,
+            Err(err) if is_transient_send_error(&err) => {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                build().send().await?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let mut answer: Value = response.error_for_status()?.json().await?;
         Ok(answer["answers"]["q"].take())
     }
+}
+
+fn is_transient_send_error(err: &reqwest::Error) -> bool {
+    !err.is_timeout() && (err.is_connect() || err.is_request())
 }
 
 /// How a tree ended, in the terms a prepared reply was written for.
@@ -5298,5 +5316,46 @@ mod tests {
         // three_steps() includes Failed("p-2"), so nothing is missing there.
         let with_fail = three_steps();
         assert!(!with_fail.missing_risky_failure(&g));
+    }
+
+    #[tokio::test]
+    async fn decision_model_post_retries_once_on_transient_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            // 1st connection: drop immediately before sending HTTP response.
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+            // 2nd connection: return valid decision JSON.
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"answers":{"q":{"type":"choice","choice":"0","probabilities":{"0":0.95,"none":0.05}}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let model = super::DecisionModel {
+            http: reqwest::Client::new(),
+            url: format!("http://{addr}/decide"),
+            model: "test".into(),
+            key: None,
+        };
+        let ans = model
+            .post(&serde_json::json!({"model": "test", "state": {}, "questions": {"q": {}}}))
+            .await
+            .expect("retry should recover from immediate drop");
+        assert_eq!(ans["choice"], "0");
+        let _ = server.await;
     }
 }

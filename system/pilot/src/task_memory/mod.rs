@@ -21,8 +21,10 @@ use std::sync::{Mutex, PoisonError};
 
 mod clauses;
 mod curation;
+mod subtasks;
 use clauses::Clause;
 use curation::{Lesson, Recovery};
+use subtasks::{Subtask, SubtaskProgram};
 
 /// A point on the map.
 type Point = (f64, f64);
@@ -165,6 +167,32 @@ impl Mode {
     }
 }
 
+/// Template-free subtask abstraction mode (`"memory_subtasks"` in `context_json`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SubtaskMode {
+    /// Disabled: use `clauses.rs` only (identical to m86s2).
+    #[default]
+    Off,
+    /// Use fast-path `clauses.rs` first; fall back to template-free subtasks on free-form commands.
+    Fallback,
+    /// Bypass `clauses.rs` and `align()` completely; route strictly through template-free subtasks.
+    Only,
+}
+
+impl SubtaskMode {
+    fn parse(val: &Value) -> Self {
+        match val {
+            Value::Bool(true) => Self::Fallback,
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "fallback" | "auto" | "true" => Self::Fallback,
+                "only" | "strict" => Self::Only,
+                _ => Self::Off,
+            },
+            _ => Self::Off,
+        }
+    }
+}
+
 /// One tree a task dispatched, as kept.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 struct Segment {
@@ -206,6 +234,10 @@ struct Episode {
     /// When it was kept, in Unix seconds, so that runs found broken afterwards
     /// can be told apart.
     when: f64,
+    /// Template-free parameterized subtasks abstracted during curation (optional
+    /// for backward compatibility with older stores).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subtasks: Vec<Subtask>,
 }
 
 /// The kept runs of one mode, as saved in the sessions root.
@@ -332,6 +364,8 @@ struct Source<'a> {
     whole: bool,
     /// The kept steps it names outside itself, each with this run's step in its place.
     ops: HashMap<String, String>,
+    /// Extra allowed map places (e.g. dynamically mapped trash bin) accepted by `Places::named` and `own_names`.
+    extra_places: Vec<String>,
 }
 
 /// A kept run's steps for a run of clauses of its command (one, or several the
@@ -469,6 +503,20 @@ pub(crate) struct TaskMemory {
     step_risks: Vec<RiskStat>,
     /// Normalized places where served clause programs previously failed.
     failed_places: HashSet<String>,
+    /// Template-free subtask engine mode (`"memory_subtasks"`).
+    subtask_mode: SubtaskMode,
+    /// Executable subtask programs indexed from `kept` episodes.
+    subtask_programs: Vec<SubtaskProgram>,
+    /// Subtask program indices already tried this turn.
+    tried_subtasks: HashSet<usize>,
+    /// Execution phases already served by template-free subtasks this turn.
+    served_subtask_phases: HashSet<String>,
+    /// Pending subtask phase awaiting Scene check before committing to `served_subtask_phases`.
+    serving_subtask_phase: Option<String>,
+    /// Pending subtask `(shape, place)` awaiting dispatch to track failure records.
+    serving_subtask_shape: Option<(String, String)>,
+    /// Dispatched subtask trees `(run_index, shape, place)` for failure accounting.
+    served_subtask_shapes: Vec<(usize, String, String)>,
 }
 
 fn log(event: Value) {
@@ -511,6 +559,7 @@ impl TaskMemory {
         let d3_risk = context["memory_d3_risk"].as_bool().unwrap_or(false);
         let d3_hints = context["memory_d3_hints"].as_bool().unwrap_or(false);
         let d3_choose = context["memory_d3_choose"].as_bool().unwrap_or(false);
+        let subtask_mode = SubtaskMode::parse(&context["memory_subtasks"]);
         let lessons = store.lessons;
         let recoveries = store.recoveries;
         let step_risks = store.step_risks;
@@ -521,7 +570,12 @@ impl TaskMemory {
             .filter(|p| !p.is_empty())
             .collect();
         let programs = programs(&all);
-        let records = records(&programs, &store.failed);
+        let subtask_programs = if subtask_mode != SubtaskMode::Off {
+            subtasks::index_programs(&all)
+        } else {
+            Vec::new()
+        };
+        let records = records(&programs, &subtask_programs, &store.failed);
         let mut aligned: Vec<(usize, Aligned)> = store
             .episodes
             .into_iter()
@@ -538,6 +592,7 @@ impl TaskMemory {
             "aligned": aligned.iter().map(|a| json!({"spans": a.spans, "segments": a.episode.segments.len()}))
                 .collect::<Vec<_>>(),
             "clause_programs": programs.len(),
+            "subtask_programs": subtask_programs.len(),
             "failed": store.failed.len(),
             "retired": records.iter().filter(|(_, r)| r.retired()).map(|(shape, _)| shape).collect::<Vec<_>>(),
         }));
@@ -591,6 +646,13 @@ impl TaskMemory {
             d3_choose,
             step_risks,
             failed_places,
+            subtask_mode,
+            subtask_programs,
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
         })
     }
 
@@ -965,6 +1027,8 @@ impl TaskMemory {
             self.in_clause = None;
             self.serving = false;
             self.serving_program = None;
+            self.serving_subtask_phase = None;
+            self.serving_subtask_shape = None;
             log(
                 json!({"what": "refuse", "tree": self.run.len(), "why": "repeats last empty find without moving"}),
             );
@@ -983,6 +1047,9 @@ impl TaskMemory {
             Ok(checked) => {
                 self.served_clauses
                     .extend(std::mem::take(&mut self.serving_clauses));
+                if let Some(ph) = self.serving_subtask_phase.take() {
+                    self.served_subtask_phases.insert(ph);
+                }
                 Some(checked)
             }
             Err(why) => {
@@ -990,6 +1057,8 @@ impl TaskMemory {
                 self.in_clause = None;
                 self.serving = false;
                 self.serving_program = None;
+                self.serving_subtask_phase = None;
+                self.serving_subtask_shape = None;
                 if self.served_whole {
                     self.stop_whole(why);
                 } else {
@@ -1034,6 +1103,9 @@ impl TaskMemory {
         {
             return Some(reply);
         }
+        if self.mode == Mode::Clauses && self.subtask_mode == SubtaskMode::Only {
+            return self.next_subtask(state).await;
+        }
         if self.whole_stopped.is_none() && !self.aligned.is_empty() {
             if let Some(reply) = self.next_whole(state).await {
                 return Some(reply);
@@ -1042,7 +1114,12 @@ impl TaskMemory {
             self.stop_whole("no kept run of this command".into());
         }
         if self.mode == Mode::Clauses && self.stopped.is_none() {
-            return self.next_clause(state).await;
+            if let Some(reply) = self.next_clause(state).await {
+                return Some(reply);
+            }
+            if self.subtask_mode == SubtaskMode::Fallback && self.stopped.is_none() {
+                return self.next_subtask(state).await;
+            }
         }
         None
     }
@@ -1101,6 +1178,7 @@ impl TaskMemory {
             spans: aligned.spans.clone(),
             whole: true,
             ops,
+            extra_places: Vec::new(),
         };
         match self.instantiate(&source, state).await {
             Ok((reply, bound)) => {
@@ -1271,6 +1349,243 @@ impl TaskMemory {
         None
     }
 
+    /// Template-free subtask retrieval & slot binding (`memory_subtasks`):
+    /// extracts grounded entities from live Scene state, asks calibrated T1 to
+    /// pick the single next subtask (or `"none"`), matches against indexed
+    /// [`SubtaskProgram`]s by typed slots, and runs the full safety pipeline
+    /// (`tree0_fast_gate`, `instantiate`, `premises_hold_with`).
+    async fn next_subtask(&mut self, state: &Value) -> Option<Value> {
+        if self.subtask_programs.is_empty() || self.stopped.is_some() {
+            return None;
+        }
+        let phase = subtasks::infer_phase(&self.run, state, self.began_at);
+        let entities = subtasks::extract_entities(&self.command, state, &self.kept, &self.lessons);
+        let candidates = subtasks::build_candidates(
+            phase,
+            &entities,
+            &self.subtask_programs,
+            state,
+            &self.served_subtask_phases,
+        );
+        if candidates.is_empty() {
+            return None;
+        }
+        let selected =
+            subtasks::select_goal_with_t1(&self.command, &self.run, phase, &candidates, self.tau)
+                .await;
+        let chosen_idx = match selected {
+            Ok(idx) => {
+                log(json!({
+                    "what": "subtask_select",
+                    "tree": self.run.len(),
+                    "phase": phase.key(),
+                    "goal": candidates[idx].description,
+                    "family": candidates[idx].family.label(),
+                    "object": candidates[idx].object,
+                    "place": candidates[idx].place,
+                    "candidates": candidates.len(),
+                }));
+                idx
+            }
+            Err(why) => {
+                log(json!({
+                    "what": "subtask_refuse",
+                    "tree": self.run.len(),
+                    "phase": phase.key(),
+                    "why": why,
+                    "candidates": candidates.len(),
+                }));
+                return None;
+            }
+        };
+        let goal = candidates[chosen_idx].clone();
+        let ranked = subtasks::rank_programs_for_goal(
+            &goal,
+            &self.subtask_programs,
+            &self.kept,
+            &self.records,
+            state,
+        );
+        self.serve_ranked_subtask(phase, &goal, ranked, state).await
+    }
+
+    /// Map `op_id` references in a subtask slice (`{"var": "<old_op>", ...}`)
+    /// to the latest matching `ok` step of the same capability kind in `self.run`
+    /// (for example, rebinding Tree 1 `pick` to Tree 0's `find` result).
+    fn subtask_ops(&self, episode: &Episode, tree: &Value) -> (HashMap<String, String>, Spans) {
+        let mut out = HashMap::new();
+        let mut looked: Spans = Vec::new();
+        let names = nodes(tree).into_iter().filter_map(|v| {
+            let fields = v.as_object()?;
+            let name = fields.get("var")?.as_str()?;
+            (crate::expression::is_reference(fields) && crate::rtdl_stream::is_op_id(name))
+                .then(|| name.to_string())
+        });
+        let label_of = |segment: &Segment, index: usize| {
+            let reply = serde_json::from_str::<Value>(&segment.reply).ok()?;
+            let nodes = crate::speculation::do_nodes(&reply["rtdl"]);
+            nodes.get(index)?["args"]["label"].as_str().map(norm_label)
+        };
+        for name in names {
+            if out.contains_key(&name) {
+                continue;
+            }
+            let kept = episode.segments.iter().enumerate().find_map(|(si, seg)| {
+                seg.op_ids
+                    .iter()
+                    .position(|id| id == &name)
+                    .map(|idx| (si, idx, clauses::kind_of(seg, idx)))
+            });
+            let Some((kept_si, kept_idx, kept_kind)) = kept else {
+                continue;
+            };
+            let now = self.run.iter().enumerate().rev().find_map(|(si, seg)| {
+                seg.op_ids
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, op_id)| {
+                        (clauses::kind_of(seg, idx) == kept_kind
+                            && seg.signature.get(idx).is_some_and(|s| s == "ok"))
+                        .then(|| (si, idx, op_id.clone()))
+                    })
+            });
+            if let Some((now_si, now_idx, op_id)) = now {
+                out.insert(name, op_id);
+                if let (Some(old), Some(new)) = (
+                    label_of(&episode.segments[kept_si], kept_idx),
+                    label_of(&self.run[now_si], now_idx),
+                ) && old != new
+                {
+                    looked.push((old, new));
+                }
+            }
+        }
+        (out, looked)
+    }
+
+    /// Instantiate the best valid candidate in `ranked` for `goal` (also usable
+    /// directly in deterministic unit tests without calling external T1).
+    async fn serve_ranked_subtask(
+        &mut self,
+        phase: subtasks::Phase,
+        goal: &subtasks::GoalCandidate,
+        ranked: Vec<(usize, Spans, Vec<String>)>,
+        state: &Value,
+    ) -> Option<Value> {
+        let navigated_prev = self.run.last().is_some_and(|prev| {
+            prev.contracts.iter().enumerate().any(|(idx, _)| {
+                clauses::kind_of(prev, idx) == "navigate"
+                    && prev.signature.get(idx).is_some_and(|st| st == "ok")
+            })
+        });
+        for (prog_idx, spans, extra_places) in ranked {
+            if !self.tried_subtasks.insert(prog_idx) {
+                continue;
+            }
+            let prog = self.subtask_programs[prog_idx].clone();
+            let Some(&(seg_idx, ref steps)) = prog.parts.first() else {
+                continue;
+            };
+            let ep = self.kept[prog.episode].clone();
+            let Some(kept_seg) = ep.segments.get(seg_idx) else {
+                continue;
+            };
+            if self.curate {
+                let acting = clauses::acting_kinds(kept_seg, steps);
+                if matches!(acting.first().map(String::as_str), Some("pick" | "place"))
+                    && !navigated_prev
+                {
+                    continue;
+                }
+            }
+            let Ok(kept_val) = serde_json::from_str::<Value>(&kept_seg.reply) else {
+                continue;
+            };
+            let Some(mut tree) = clauses::slice(&kept_val["rtdl"], steps) else {
+                continue;
+            };
+            if tree["op"] != "sequence" {
+                tree = json!({"op": "sequence", "children": [tree]});
+            }
+            if self.state_gate && self.run.is_empty() {
+                let local_rec = goal
+                    .place
+                    .as_deref()
+                    .and_then(|pl| self.records.get(&at_place(&prog.shape, pl)))
+                    .map_or(0, |r| r.kept);
+                let local_kept = self.room_episodes(state).max(local_rec);
+                if let Some(why) = self.tree0_fast_gate(&tree, &spans, &ep, Some(local_kept), state)
+                {
+                    log(json!({
+                        "what": "gate_skip_subtask",
+                        "tree": 0,
+                        "program": prog_idx,
+                        "why": why,
+                    }));
+                    continue;
+                }
+            }
+            let reply_raw = json!({"content": "", "rtdl": tree, "task_updates": []});
+            let (ops, looked) = self.subtask_ops(&ep, &reply_raw["rtdl"]);
+            let mut spans = spans;
+            for span in looked {
+                if !spans.iter().any(|(old, _)| *old == span.0) {
+                    spans.push(span);
+                }
+            }
+            let source = Source {
+                episode: &ep,
+                segment: seg_idx,
+                reply: reply_raw,
+                spans: spans.clone(),
+                whole: false,
+                ops,
+                extra_places,
+            };
+            match self.instantiate(&source, state).await {
+                Ok((mut reply, bound)) => {
+                    reply["content"] = json!(format!("Next: {}.", goal.description));
+                    reply["rtdl_description"] = json!(goal.description);
+                    reply["rtdl"]["description"] = json!(goal.description);
+                    log(json!({
+                        "what": "serve_subtask",
+                        "tree": self.run.len(),
+                        "phase": phase.key(),
+                        "intent": prog.intent,
+                        "goal": goal.description,
+                        "program": prog_idx,
+                        "kept_run": prog.episode,
+                        "spans": spans,
+                        "bound": bound,
+                        "steps": steps.len(),
+                    }));
+                    self.serving = true;
+                    self.served_whole = false;
+                    self.serving_program = None;
+                    self.serving_subtask_phase = Some(phase.key().to_string());
+                    self.serving_subtask_shape =
+                        Some((prog.shape, goal.place.clone().unwrap_or_default()));
+                    return Some(reply);
+                }
+                Err(why) => {
+                    log(json!({
+                        "what": "refuse_subtask",
+                        "tree": self.run.len(),
+                        "program": prog_idx,
+                        "why": why,
+                    }));
+                    if self.curate
+                        && (why.contains("is listed now") || why.contains("unresolved category"))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// `ranked` (programs for clause `at`, best first) with, where the best
     /// ones not served yet are as long and fared alike but do different steps,
     /// those of the shape the decision model chooses first (asked once a turn);
@@ -1397,6 +1712,7 @@ impl TaskMemory {
             spans: spans.clone(),
             whole: false,
             ops,
+            extra_places: Vec::new(),
         };
         let (first, last) = program.covers[part];
         let serves: Vec<usize> =
@@ -1651,13 +1967,18 @@ impl TaskMemory {
                 stale.join(", ")
             ));
         }
-        let (spans, rooms) = with_rooms(&source.spans, state, &episode.command, &self.command);
+        let (spans, mut rooms) = with_rooms(&source.spans, state, &episode.command, &self.command);
+        for pl in &source.extra_places {
+            if !rooms.iter().any(|r| r.eq_ignore_ascii_case(pl)) {
+                rooms.push(pl.clone());
+            }
+        }
         // What the command names, without the scene its text first sets.
         let said = clauses::command_line(&self.command).to_string();
         let mut reply = kept.clone();
         put_in(&mut reply, &spans);
         if !source.whole {
-            own_names(episode, &reply["rtdl"], &spans, &said)?;
+            own_names(episode, &reply["rtdl"], &spans, &said, &source.extra_places)?;
         }
         let mut bound = serde_json::Map::new();
         let mut places = Places::of(episode, state, &spans, rooms);
@@ -1716,6 +2037,7 @@ impl TaskMemory {
         let kinds: Vec<String> = clauses::split(&episode.command)
             .iter()
             .flat_map(|c| c.names().to_vec())
+            .chain(subtasks::subtask_names(episode))
             .filter(|name| !places.hold(name) && contains_word(&said, name))
             .collect();
         let chosen = |label: &str| {
@@ -2112,22 +2434,45 @@ impl TaskMemory {
     /// named by this command (so warm rooms are not treated as cold-start).
     fn room_episodes(&self, state: &Value) -> u32 {
         let said = clauses::command_line(&self.command).to_lowercase();
-        let Some(map) = state["objects"].as_object() else {
-            return 0;
-        };
-        let rooms: Vec<&str> = map
-            .keys()
-            .map(String::as_str)
-            .filter(|r| *r != "elsewhere" && contains_word(&said, r))
-            .collect();
+        let mut rooms: HashSet<String> = HashSet::new();
+        if let Some(map) = state["objects"].as_object() {
+            for r in map.keys() {
+                if r != "elsewhere" && contains_word(&said, r) {
+                    rooms.insert(r.to_lowercase());
+                }
+            }
+        }
+        if let Some(rooms_of) = state["rooms_of"].as_object() {
+            for (pl, room) in rooms_of {
+                if contains_word(&said, pl)
+                    && let Some(r) = room.as_str()
+                {
+                    rooms.insert(r.to_lowercase());
+                }
+            }
+        }
         if rooms.is_empty() {
             return 0;
         }
+        let rooms_of = state["rooms_of"].as_object();
         self.kept
             .iter()
             .filter(|ep| {
                 let ec = clauses::command_line(&ep.command).to_lowercase();
-                rooms.iter().any(|r| contains_word(&ec, r))
+                if rooms.iter().any(|r| contains_word(&ec, r)) {
+                    return true;
+                }
+                if let Some(rof) = rooms_of {
+                    for (pl, room) in rof {
+                        if let Some(r) = room.as_str()
+                            && rooms.contains(&r.to_lowercase())
+                            && contains_word(&ec, pl)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
             })
             .count() as u32
     }
@@ -2378,6 +2723,7 @@ impl TaskMemory {
                 spans: spans2,
                 whole: false,
                 ops: ops2,
+                extra_places: Vec::new(),
             };
             if let Ok((inst2, _)) = self.instantiate(&source2, state).await {
                 let mut ch1 = match (
@@ -2548,11 +2894,6 @@ impl TaskMemory {
                 if sr >= 0.10 {
                     g.stop_rate_floor = g.stop_rate_floor.max(sr.min(0.8));
                 }
-                if self.recoveries.iter().any(|r| {
-                    r.failed_contract == "navigate" && norm_label(&r.place) == norm_label(pl)
-                }) {
-                    g.stop_rate_floor = g.stop_rate_floor.max(0.15);
-                }
             }
         }
 
@@ -2659,23 +3000,33 @@ impl TaskMemory {
         if np.is_empty() {
             return 0.0;
         }
-        let mut best: f64 = 0.0;
+        let mut emp_total: u32 = 0;
+        let mut emp_post: f64 = 0.0;
         for rs in &self.step_risks {
-            if rs.contract == contract && norm_label(&rs.place) == np && rs.failures >= 1 {
-                let post = (rs.failures as f64 + 0.5) / (rs.total as f64 + 2.0);
-                best = best.max(post);
+            if rs.contract == contract && norm_label(&rs.place) == np {
+                emp_total = emp_total.max(rs.total);
+                if rs.failures >= 1 {
+                    let post = (rs.failures as f64 + 0.5) / (rs.total as f64 + 2.0);
+                    emp_post = emp_post.max(post);
+                }
             }
         }
-        if contract != "stop"
-            && self
-                .recoveries
-                .iter()
-                .any(|r| r.failed_contract == contract && norm_label(&r.place) == np)
-        {
-            best = best.max(0.35);
-        }
-        if matches!(contract, "pick" | "place" | "navigate") && self.failed_places.contains(&np) {
-            best = best.max(0.25);
+        let mut best = emp_post;
+        // Bootstrap from curated recoveries / failed clause places only until
+        // empirical `step_risks` accumulates >= 3 observations for `(contract, place)`,
+        // preventing stale recovery entries from inflating background branches forever.
+        if emp_total < 3 {
+            if contract != "stop"
+                && self
+                    .recoveries
+                    .iter()
+                    .any(|r| r.failed_contract == contract && norm_label(&r.place) == np)
+            {
+                best = best.max(0.35);
+            }
+            if matches!(contract, "pick" | "place") && self.failed_places.contains(&np) {
+                best = best.max(0.25);
+            }
         }
         best
     }
@@ -2756,9 +3107,21 @@ impl TaskMemory {
                 }
             }
             // Record read-set stop outcome per room/place for trees that ran physical actions.
-            if !seg_places.is_empty() {
+            let stop_places: Vec<String> = if !seg_places.is_empty() {
+                seg_places.into_iter().collect()
+            } else if seg.contracts.iter().any(|c| {
+                matches!(
+                    short_contract(c),
+                    "place" | "pick" | "navigate" | "goal_near"
+                )
+            }) {
+                cmd_rooms.clone()
+            } else {
+                Vec::new()
+            };
+            if !stop_places.is_empty() {
                 let stopped = !had_fail && had_cancel;
-                for pl in seg_places {
+                for pl in stop_places {
                     let entry = agg.entry(("stop".to_string(), pl)).or_insert((0, 0));
                     if stopped {
                         entry.0 += 1;
@@ -2818,6 +3181,7 @@ impl TaskMemory {
                 command: rec.command.clone(),
                 segments: vec![rec.segment.clone()],
                 when: rec.when,
+                subtasks: Vec::new(),
             };
             let source = Source {
                 episode: &ep,
@@ -2826,6 +3190,7 @@ impl TaskMemory {
                 spans,
                 whole: false,
                 ops: HashMap::new(),
+                extra_places: Vec::new(),
             };
             if let Ok((mut reply, bound)) = self.instantiate(&source, state).await {
                 let text = format!("Recover failed {failed_contract} using curated approach");
@@ -2865,6 +3230,10 @@ impl TaskMemory {
         let reused = std::mem::take(&mut self.serving);
         if let Some((p, place)) = self.serving_program.take().filter(|_| reused) {
             self.served_programs.push((self.run.len(), p, place));
+        }
+        if let Some((shape, place)) = self.serving_subtask_shape.take().filter(|_| reused) {
+            self.served_subtask_shapes
+                .push((self.run.len(), shape, place));
         }
         self.run.push(Segment {
             reply: reply.to_string(),
@@ -2958,7 +3327,7 @@ impl TaskMemory {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |since| since.as_secs_f64());
         // Served programs whose steps failed, whether or not the run is kept.
-        let failed: Vec<Failed> = self
+        let mut failed: Vec<Failed> = self
             .served_programs
             .iter()
             .filter(|(t, ..)| self.run[*t].signature.iter().any(|step| step == "failed"))
@@ -2968,6 +3337,16 @@ impl TaskMemory {
                 when,
             })
             .collect();
+        failed.extend(
+            self.served_subtask_shapes
+                .iter()
+                .filter(|(t, ..)| self.run[*t].signature.iter().any(|step| step == "failed"))
+                .map(|(_, shape, place)| Failed {
+                    shape: shape.clone(),
+                    place: place.clone(),
+                    when,
+                }),
+        );
         let shapes: Vec<&str> = failed.iter().map(|f| f.shape.as_str()).collect();
         let shapes = json!(shapes);
         let store_path = path(self.mode);
@@ -2996,6 +3375,7 @@ impl TaskMemory {
                     command: self.command,
                     segments: self.run,
                     when,
+                    subtasks: Vec::new(),
                 };
                 if let Some(vlm) = vlm {
                     tokio::spawn(async move {
@@ -3031,6 +3411,7 @@ impl TaskMemory {
             command: self.command,
             segments: self.run,
             when,
+            subtasks: Vec::new(),
         });
         let kept = keep(&store_path, episode, failed).unwrap_or_else(|why| {
             warn!("[pilot/segue] task memory not saved: {why}");
@@ -3220,12 +3601,23 @@ fn program(
 /// How programs fared, by shape, anywhere and (keyed by [`at_place`]) at the
 /// places their clauses named: the kept runs that made each, and the served
 /// ones that failed.
-fn records(programs: &[Program], failed: &[Failed]) -> HashMap<String, Record> {
+fn records(
+    programs: &[Program],
+    subtask_programs: &[SubtaskProgram],
+    failed: &[Failed],
+) -> HashMap<String, Record> {
     let mut out: HashMap<String, Record> = HashMap::new();
     for program in programs {
         out.entry(program.shape.clone()).or_default().kept += 1;
         if !program.place.is_empty() {
             let here = at_place(&program.shape, &program.place);
+            out.entry(here).or_default().kept += 1;
+        }
+    }
+    for sp in subtask_programs {
+        out.entry(sp.shape.clone()).or_default().kept += 1;
+        if !sp.place.is_empty() {
+            let here = at_place(&sp.shape, &sp.place);
             out.entry(here).or_default().kept += 1;
         }
     }
@@ -3324,16 +3716,25 @@ fn own_names(
     tree: &Value,
     spans: &[(String, String)],
     command: &str,
+    extra_places: &[String],
 ) -> Result<(), String> {
     let mut text = Vec::new();
     world_text(tree, &mut text);
     let text = text.join(" ");
-    for name in clauses::split(&episode.command)
-        .iter()
-        .flat_map(Clause::names)
-    {
+    let clause_names: Vec<String> = clauses::split(&episode.command)
+        .into_iter()
+        .flat_map(|c| c.names().to_vec())
+        .collect();
+    let ep_cmd = clauses::command_line(&episode.command);
+    let sub_names: Vec<String> = subtasks::subtask_names(episode)
+        .into_iter()
+        .filter(|name| contains_word(ep_cmd, name))
+        .collect();
+    for name in clause_names.iter().chain(&sub_names) {
         let kept = replace_spans(name, spans) == *name;
-        if kept && contains_word(&text, name) && !contains_word(command, name) {
+        let allowed = contains_word(command, name)
+            || extra_places.iter().any(|p| p.eq_ignore_ascii_case(name));
+        if kept && contains_word(&text, name) && !allowed {
             return Err(format!("names the {name} of the kept command"));
         }
     }
@@ -3538,40 +3939,59 @@ fn infer_step_places(
     let mut out: Vec<String> = Vec::new();
     let mut push_uniq = |s: &str| {
         let n = norm_label(s);
-        if !n.is_empty() && !out.contains(&n) {
+        if !n.is_empty() && n != "instruction point" && !out.contains(&n) {
             out.push(n);
         }
     };
-    if short == "place"
-        && let Some(target) = args["target"].as_str()
-    {
-        push_uniq(target);
-    }
-    if short == "pick"
-        && let Some(obj) = args["object"].as_str()
-    {
-        push_uniq(obj);
-    }
-    if short == "navigate"
-        && let Some(pos) = args["goal"]["pose"]["position"].as_object()
-        && let (Some(x), Some(y)) = (
-            pos.get("x").and_then(Value::as_f64),
-            pos.get("y").and_then(Value::as_f64),
-        )
-    {
-        let mut nearest: Option<(&str, f64)> = None;
-        for (name, &(px, py)) in places_map {
-            let d = (x - px).hypot(y - py);
-            if d <= 1.2 && nearest.is_none_or(|(_, best)| d < best) {
-                nearest = Some((name.as_str(), d));
+    match short {
+        "place" => {
+            if let Some(target) = args["target"].as_str()
+                && !target.trim().is_empty()
+            {
+                push_uniq(target);
+                return out;
+            }
+            for cp in cmd_places {
+                push_uniq(cp);
             }
         }
-        if let Some((name, _)) = nearest {
-            push_uniq(name);
+        "navigate" => {
+            // Only attribute `navigate` to a place when its literal goal resolves
+            // near a known non-home map place; never smear `cmd_places` across
+            // dynamic variable-goal (`goal_near`) or return-home navigations.
+            if let Some(pos) = args["goal"]["pose"]["position"].as_object()
+                && let (Some(x), Some(y)) = (
+                    pos.get("x").and_then(Value::as_f64),
+                    pos.get("y").and_then(Value::as_f64),
+                )
+            {
+                let mut nearest: Option<(&str, f64)> = None;
+                for (name, &(px, py)) in places_map {
+                    if name.starts_with("scene.") {
+                        continue;
+                    }
+                    let d = (x - px).hypot(y - py);
+                    if d <= 1.2 && nearest.is_none_or(|(_, best)| d < best) {
+                        nearest = Some((name.as_str(), d));
+                    }
+                }
+                if let Some((name, _)) = nearest {
+                    push_uniq(name);
+                }
+            }
         }
-    }
-    for cp in cmd_places {
-        push_uniq(cp);
+        "pick" | "goal_near" => {
+            if short == "pick"
+                && let Some(obj) = args["object"].as_str()
+                && !obj.starts_with("scene.object.")
+            {
+                push_uniq(obj);
+            }
+            for cp in cmd_places {
+                push_uniq(cp);
+            }
+        }
+        _ => {}
     }
     out
 }
@@ -4598,6 +5018,7 @@ mod tests {
             command: kept.into(),
             segments,
             when: 0.0,
+            subtasks: Vec::new(),
         };
         TaskMemory {
             mode: Mode::Programs,
@@ -4646,6 +5067,13 @@ mod tests {
             d3_choose: false,
             step_risks: Vec::new(),
             failed_places: HashSet::new(),
+            subtask_mode: SubtaskMode::Off,
+            subtask_programs: Vec::new(),
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
         }
     }
 
@@ -4665,6 +5093,7 @@ mod tests {
             spans: aligned.spans.clone(),
             whole: true,
             ops,
+            extra_places: Vec::new(),
         };
         memory.instantiate(&source, state).await
     }
@@ -5066,6 +5495,7 @@ mod tests {
             command: "Get a red bull from the cabinet and give it to Robin".into(),
             segments: vec![segment],
             when: 0.0,
+            subtasks: Vec::new(),
         };
         assert!(handled(
             &episode,
@@ -5083,6 +5513,7 @@ mod tests {
                 ..Default::default()
             }],
             when: 0.0,
+            subtasks: Vec::new(),
         };
         assert!(!handled(&speech, &spans(&[("name", "country")])));
     }
@@ -5451,6 +5882,7 @@ mod tests {
             command: "Find a cup in the kitchen then take it and throw it in the trash".into(),
             segments,
             when: 0.0,
+            subtasks: Vec::new(),
         }];
         let mut memory = memory(command, command, Vec::new());
         memory.mode = Mode::Clauses;
@@ -5608,6 +6040,7 @@ mod tests {
                 ..Default::default()
             }],
             when: 1.0,
+            subtasks: Vec::new(),
         };
         let take_place = Episode {
             command: "Locate a food in the living room then take it and place it on the shelf"
@@ -5655,6 +6088,7 @@ mod tests {
                 },
             ],
             when: 2.0,
+            subtasks: Vec::new(),
         };
         let kept = vec![go_find, take_place];
         let command =
@@ -5720,14 +6154,15 @@ mod tests {
             command: "Find a cup in the kitchen then take it".into(),
             segments: Vec::new(),
             when: 0.0,
+            subtasks: Vec::new(),
         };
         let tree = json!({"op": "do", "cap": "pick", "args": {"object": "cup"}});
         let command = "Go to the kitchen then take it";
-        assert!(own_names(&episode, &tree, &[], command).is_err());
+        assert!(own_names(&episode, &tree, &[], command, &[]).is_err());
         let spans = spans(&[("cup", "bowl")]);
         let mut renamed = tree.clone();
         put_in(&mut renamed, &spans);
-        assert!(own_names(&episode, &renamed, &spans, command).is_ok());
+        assert!(own_names(&episode, &renamed, &spans, command, &[]).is_ok());
     }
 
     #[test]
@@ -5738,6 +6173,7 @@ mod tests {
             command: command.into(),
             segments: vec![],
             when: 0.0,
+            subtasks: Vec::new(),
         };
         for _ in 0..KEEP + 1 {
             assert!(keep(&path, Some(episode("a")), Vec::new()).unwrap());
@@ -5816,6 +6252,7 @@ mod tests {
                 .into(),
             segments,
             when: 0.0,
+            subtasks: Vec::new(),
         }];
         let programs = programs(&kept);
         let shapes: Vec<(usize, usize, &str)> = programs
@@ -5883,6 +6320,7 @@ mod tests {
                 ),
             ],
             when: 0.0,
+            subtasks: Vec::new(),
         }];
         let take = programs(&kept).into_iter().find(|p| p.clause == 0).unwrap();
         assert_eq!(take.parts, [(0, vec![0, 1]), (2, vec![0, 1, 2])]);
@@ -5946,13 +6384,13 @@ mod tests {
                 n
             ]
         };
-        memory.records = records(&memory.programs, &failed(1));
+        memory.records = records(&memory.programs, &[], &failed(1));
         let (anywhere, _) = memory.fared(p, "");
         let (there, retired) = memory.fared(p, "dishwasher");
         let (elsewhere, _) = memory.fared(p, "cabinet");
         assert!(there < elsewhere && !retired);
         assert_eq!(anywhere, elsewhere);
-        memory.records = records(&memory.programs, &failed(2));
+        memory.records = records(&memory.programs, &[], &failed(2));
         assert!(memory.fared(p, "dishwasher").1);
         assert!(!memory.fared(p, "cabinet").1);
     }
@@ -5976,7 +6414,7 @@ mod tests {
                 n
             ]
         };
-        memory.records = records(&memory.programs, &failed(1));
+        memory.records = records(&memory.programs, &[], &failed(1));
         assert_eq!(memory.records[&shape], Record { kept: 1, failed: 1 });
         assert!(memory.records[&shape].score() < Record { kept: 1, failed: 0 }.score());
         assert!(
@@ -5985,7 +6423,7 @@ mod tests {
                 .iter()
                 .any(|(q, _)| q == p)
         );
-        memory.records = records(&memory.programs, &failed(2));
+        memory.records = records(&memory.programs, &[], &failed(2));
         assert!(
             !memory
                 .programs_for(&clauses, 1, &HashMap::new())
@@ -6119,6 +6557,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            subtasks: Vec::new(),
         };
         let raw = r#"{
             "keep_episode": true,
@@ -6176,6 +6615,7 @@ mod tests {
             command: "Find a mangosteen in the kitchen".into(),
             segments: vec![seg.clone()],
             when: 1.0,
+            subtasks: Vec::new(),
         };
         let state = json!({
             "places": [
@@ -6304,6 +6744,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            subtasks: Vec::new(),
         };
         let ep2 = Episode {
             command: "Find a pepsi in the kitchen then bring it to me".into(),
@@ -6334,11 +6775,12 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            subtasks: Vec::new(),
         };
         let cmd = "Find a cup in the kitchen then take it and bring it to me";
         let kept = vec![ep1, ep2];
         let progs = programs(&kept);
-        let recs = records(&progs, &[]);
+        let recs = records(&progs, &[], &[]);
         let mut mem = TaskMemory {
             mode: Mode::Clauses,
             command: cmd.into(),
@@ -6395,6 +6837,13 @@ mod tests {
             d3_choose: false,
             step_risks: Vec::new(),
             failed_places: HashSet::new(),
+            subtask_mode: SubtaskMode::Off,
+            subtask_programs: Vec::new(),
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
         };
         let state = json!({
             "places": [
@@ -6630,6 +7079,13 @@ mod tests {
             d3_choose: true,
             step_risks: vec![],
             failed_places: HashSet::new(),
+            subtask_mode: SubtaskMode::Off,
+            subtask_programs: Vec::new(),
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
         };
         // Tree 0 cold start: never skipped
         assert!(!mem.skip_after_fail_triggered());
@@ -6717,6 +7173,13 @@ mod tests {
                 },
             ],
             failed_places: HashSet::new(),
+            subtask_mode: SubtaskMode::Off,
+            subtask_programs: Vec::new(),
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
         };
         let state = json!({
             "objects": {
@@ -6779,5 +7242,763 @@ mod tests {
             .find(|r| r.contract == "place" && r.place == "cooking table")
             .unwrap();
         assert_eq!((updated.failures, updated.total), (3, 3));
+    }
+
+    #[test]
+    fn curation_parses_and_remaps_subtasks_and_keeps_legacy_compat() {
+        let ep = Episode {
+            command: "The apple in the kitchen needs to go into the trash.".into(),
+            when: 10.0,
+            segments: vec![
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "tiago_camera.camera_snapshot", "args": {}},
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(1.0, -5.0)}},
+                        {"op": "do", "cap": "scene.scene_find", "args": {"label": "apple", "region": "kitchen"}}
+                    ]}}).to_string(),
+                    op_ids: vec!["op-0".into(), "op-1".into(), "op-2".into()],
+                    contracts: vec![
+                        "robonix/primitive/camera/snapshot".into(),
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/system/scene/find".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into(), "ok".into()],
+                    places: HashMap::from([("kitchen".into(), (1.0, -5.0))]),
+                    robot: Some((0.0, 0.0)),
+                    ..Default::default()
+                },
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(2.5, -5.5)}},
+                        {"op": "do", "cap": "manipulation.manipulation_place", "args": {"target": "kitchen trash bin"}},
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(0.0, 0.0)}}
+                    ]}}).to_string(),
+                    op_ids: vec!["op-3".into(), "op-4".into(), "op-5".into()],
+                    contracts: vec![
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/place".into(),
+                        "robonix/service/navigation/navigate".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into(), "ok".into()],
+                    places: HashMap::from([
+                        ("kitchen trash bin".into(), (2.5, -5.5)),
+                        ("instruction point".into(), (0.0, 0.0)),
+                    ]),
+                    robot: Some((1.0, -5.0)),
+                    ..Default::default()
+                },
+            ],
+            subtasks: Vec::new(),
+        };
+        // Note: clauses::split returns empty on this free-form command!
+        assert!(clauses::split(&ep.command).is_empty());
+
+        let raw = r#"{
+            "keep_episode": true,
+            "segments": [
+                {"tree": 0, "keep_steps": [0, 1, 2]},
+                {"tree": 1, "keep_steps": [0, 1, 2]}
+            ],
+            "subtasks": [
+                {"intent": "find", "summary": "find apple in kitchen",
+                 "slots": [{"role": "object", "value": "apple"}, {"role": "source", "value": "kitchen"}, {"role": "object", "value": "scene.object.99"}],
+                 "steps": [{"tree": 0, "steps": [1, 2]}]},
+                {"intent": "place", "summary": "dispose in kitchen trash bin",
+                 "slots": [{"role": "target", "value": "kitchen trash bin"}],
+                 "steps": [{"tree": 1, "steps": [0, 1, 2]}]}
+            ]
+        }"#;
+        let parsed = curation::parse_curator_json(raw).expect("curator json parses");
+        let curated = curation::apply_curation(&ep, parsed);
+        let kept = curated.episode.expect("kept episode");
+        // Snapshot step 0 was stripped, so original steps [1, 2] remap cleanly to [0, 1]!
+        assert_eq!(kept.segments[0].contracts.len(), 2);
+        assert_eq!(kept.subtasks.len(), 2);
+        assert_eq!(kept.subtasks[0].intent, "find");
+        assert_eq!(kept.subtasks[0].parts, vec![(0, vec![0, 1])]);
+        assert!(
+            kept.subtasks[0]
+                .slots
+                .iter()
+                .all(|s| !s.value.contains("scene.object."))
+        );
+        assert_eq!(kept.subtasks[1].intent, "place");
+        assert_eq!(kept.subtasks[1].parts, vec![(1, vec![0, 1, 2])]);
+
+        // Legacy Episode JSON without `subtasks` still deserializes and trace-extracts cleanly.
+        let legacy_json = r#"{"episodes":[{"command":"The apple in the kitchen needs to go into the trash.","segments":[],"when":1.0}]}"#;
+        let legacy_store: Store = serde_json::from_str(legacy_json).expect("legacy store parses");
+        assert!(legacy_store.episodes[0].subtasks.is_empty());
+
+        // Deterministic trace extraction works with ZERO English conjunctions/verbs.
+        let trace_subtasks = subtasks::extract_from_trace(&kept);
+        assert!(trace_subtasks.iter().any(|s| {
+            s.intent == "find"
+                && s.slots
+                    .iter()
+                    .any(|sl| sl.role == "object" && sl.value == "apple")
+                && s.slots
+                    .iter()
+                    .any(|sl| sl.role == "source" && sl.value == "kitchen")
+        }));
+        assert!(trace_subtasks.iter().any(|s| {
+            s.intent == "place"
+                && s.slots
+                    .iter()
+                    .any(|sl| sl.role == "target" && sl.value == "kitchen trash bin")
+        }));
+        assert!(trace_subtasks.iter().any(|s| s.intent == "return_home"));
+    }
+
+    #[tokio::test]
+    async fn freeform_natural_language_subtasks_match_and_bind_without_clauses() {
+        let state = json!({
+            "places": [
+                {"id": "scene.region.kitchen", "name": "kitchen", "goal": goal(1.2, -6.0)},
+                {"id": "scene.region.laundry", "name": "laundry", "goal": goal(-4.0, -1.0)},
+                {"id": "scene.region.living", "name": "living room", "goal": goal(-3.7, -4.3)},
+                {"id": "scene.poi.cabinet", "name": "cabinet", "goal": goal(-0.7, -3.1)},
+                {"id": "scene.poi.coffee", "name": "coffee table", "goal": goal(-2.3, -6.7)},
+                {"id": "scene.poi.dinner", "name": "dinner table", "goal": goal(1.6, -5.6)},
+                {"id": "scene.poi.trash", "name": "kitchen trash bin", "goal": goal(2.5, -5.5)},
+                {"id": "scene.poi.start", "name": "instruction point", "goal": goal(0.0, 0.0)}
+            ],
+            "rooms_of": {
+                "cabinet": "kitchen",
+                "coffee table": "living room",
+                "dinner table": "kitchen",
+                "kitchen trash bin": "kitchen"
+            },
+            "objects": {
+                "kitchen": [
+                    {"id": "scene.object.10", "label": "pepsi", "restored": true},
+                    {"id": "scene.object.11", "label": "seaweed", "restored": true},
+                    {"id": "scene.object.12", "label": "cabinet", "restored": true}
+                ],
+                "laundry": [
+                    {"id": "scene.object.20", "label": "white_shirt", "restored": true}
+                ],
+                "living room": [
+                    {"id": "scene.object.30", "label": "cornflakes", "restored": true}
+                ]
+            }
+        });
+
+        // Kept prior episodes (standard GPSR phrasings, NO subtasks field pre-populated).
+        let ep_kitchen = Episode {
+            command: "Find a peach in the kitchen then grasp it and place it on the coffee table".into(),
+            when: 1.0,
+            segments: vec![
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(1.2, -6.0)}},
+                        {"op": "do", "cap": "scene.scene_find", "args": {"label": "peach", "region": "kitchen"}}
+                    ]}}).to_string(),
+                    op_ids: vec!["k0".into(), "k1".into()],
+                    contracts: vec![
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/system/scene/find".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into()],
+                    places: HashMap::from([("kitchen".into(), (1.2, -6.0))]),
+                    robot: Some((0.0, 0.0)),
+                    ..Default::default()
+                },
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(-2.3, -6.7)}},
+                        {"op": "do", "cap": "manipulation.manipulation_place", "args": {"target": "coffee table"}},
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(0.0, 0.0)}}
+                    ]}}).to_string(),
+                    op_ids: vec!["k2".into(), "k3".into(), "k4".into()],
+                    contracts: vec![
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/place".into(),
+                        "robonix/service/navigation/navigate".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into(), "ok".into()],
+                    places: HashMap::from([
+                        ("coffee table".into(), (-2.3, -6.7)),
+                        ("instruction point".into(), (0.0, 0.0)),
+                    ]),
+                    robot: Some((1.2, -6.0)),
+                    ..Default::default()
+                },
+            ],
+            subtasks: Vec::new(),
+        };
+        let ep_cabinet = Episode {
+            command: "Get a red bull from the cabinet and give it to me".into(),
+            when: 2.0,
+            segments: vec![
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(-0.7, -3.1)}},
+                        {"op": "do", "cap": "scene.scene_find", "args": {"label": "red_bull", "region": "kitchen"}}
+                    ]}}).to_string(),
+                    op_ids: vec!["c0".into(), "c1".into()],
+                    contracts: vec![
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/system/scene/find".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into()],
+                    places: HashMap::from([
+                        ("cabinet".into(), (-0.7, -3.1)),
+                        ("kitchen".into(), (1.2, -6.0)),
+                    ]),
+                    robot: Some((0.0, 0.0)),
+                    ..Default::default()
+                },
+                Segment {
+                    reply: json!({"rtdl": {"op": "sequence", "children": [
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(0.0, 0.0)}},
+                        {"op": "do", "cap": "manipulation.manipulation_place", "args": {"target": "Adel"}}
+                    ]}}).to_string(),
+                    op_ids: vec!["c2".into(), "c3".into()],
+                    contracts: vec![
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/place".into(),
+                    ],
+                    signature: vec!["ok".into(), "ok".into()],
+                    places: HashMap::from([("instruction point".into(), (0.0, 0.0))]),
+                    robot: Some((-0.7, -3.1)),
+                    ..Default::default()
+                },
+            ],
+            subtasks: Vec::new(),
+        };
+        let ep_laundry = Episode {
+            command: "Navigate to the laundry then locate a fabric and take it and place it on the coffee table".into(),
+            when: 3.0,
+            segments: vec![Segment {
+                reply: json!({"rtdl": {"op": "sequence", "children": [
+                    {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(-4.0, -1.0)}},
+                    {"op": "do", "cap": "scene.scene_find", "args": {"label": "blue_shirt", "region": "laundry"}}
+                ]}}).to_string(),
+                op_ids: vec!["l0".into(), "l1".into()],
+                contracts: vec![
+                    "robonix/service/navigation/navigate".into(),
+                    "robonix/system/scene/find".into(),
+                ],
+                signature: vec!["ok".into(), "ok".into()],
+                places: HashMap::from([("laundry".into(), (-4.0, -1.0))]),
+                robot: Some((0.0, 0.0)),
+                ..Default::default()
+            }],
+            subtasks: Vec::new(),
+        };
+        let kept = vec![ep_kitchen, ep_cabinet, ep_laundry];
+        let sps = subtasks::index_programs(&kept);
+        let recs = records(&[], &sps, &[]);
+
+        // Case 0: Passive free-form command where clauses::split returns completely empty.
+        let cmd0 = "The white shirt in the laundry needs to go on the coffee table.";
+        assert!(clauses::split(cmd0).is_empty());
+        let ent0 = subtasks::extract_entities(cmd0, &state, &kept, &[]);
+        assert_eq!(ent0.objects, vec!["white shirt"]);
+        assert_eq!(ent0.places, vec!["laundry", "coffee table"]);
+
+        // Case 1: Inverted free-form command (clauses::split misparses as a single unmatchable Put).
+        let cmd1 = "Put on the coffee table the white shirt that's in the laundry.";
+        assert_eq!(clauses::split(cmd1).len(), 1);
+        let ent1 = subtasks::extract_entities(cmd1, &state, &kept, &[]);
+        assert_eq!(ent1.objects, vec!["white shirt"]);
+        assert_eq!(ent1.places, vec!["coffee table", "laundry"]);
+        let cands1 = subtasks::build_candidates(
+            subtasks::Phase::Initial,
+            &ent1,
+            &sps,
+            &state,
+            &HashSet::new(),
+        );
+        // Both places appear as unambiguous mutually-exclusive T1 options (furniture not misread as object).
+        assert_eq!(cands1.len(), 2);
+        let laundry_goal = cands1
+            .iter()
+            .find(|c| c.place.as_deref() == Some("laundry"))
+            .expect("laundry candidate");
+        let ranked1 = subtasks::rank_programs_for_goal(laundry_goal, &sps, &kept, &recs, &state);
+        assert!(!ranked1.is_empty());
+        let mut mem1 = TaskMemory {
+            mode: Mode::Clauses,
+            command: cmd1.into(),
+            task_id: "T1".into(),
+            messages: 1,
+            tau: 0.72,
+            aligned: vec![],
+            run: vec![],
+            outputs: HashMap::new(),
+            labels_for: HashMap::new(),
+            bound: HashMap::new(),
+            kept: kept.clone(),
+            programs: vec![],
+            records: recs.clone(),
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: vec![],
+            serving: false,
+            served_whole: false,
+            stopped: None,
+            whole_stopped: None,
+            refused: HashSet::new(),
+            tried: HashSet::new(),
+            served_clauses: HashSet::new(),
+            in_clause: None,
+            serving_clauses: vec![],
+            began_at: Some((0.0, 0.0)),
+            curate: true,
+            state_gate: true,
+            merge_clauses: true,
+            use_lessons: true,
+            use_recovery: true,
+            tried_recoveries: HashSet::new(),
+            after_d3: true,
+            overlap: true,
+            prefetch: None,
+            lessons: vec![],
+            recoveries: vec![],
+            skip_after_fail: true,
+            d3_risk: true,
+            d3_hints: true,
+            d3_choose: true,
+            step_risks: vec![],
+            failed_places: HashSet::new(),
+            subtask_mode: SubtaskMode::Only,
+            subtask_programs: sps.clone(),
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
+        };
+        let reply1 = mem1
+            .serve_ranked_subtask(subtasks::Phase::Initial, laundry_goal, ranked1, &state)
+            .await
+            .expect("instantiates white_shirt in laundry");
+        let dos1 = crate::speculation::do_nodes(&reply1["rtdl"]);
+        assert_eq!(dos1[1]["args"]["label"], json!("white_shirt"));
+        assert_eq!(dos1[1]["args"]["region"], json!("laundry"));
+
+        // Case 2: Furniture-to-furniture free-form command + disposal cue ("bin" -> "kitchen trash bin").
+        let cmd2 = "Could you clear the pepsi sitting on the cabinet into the bin?";
+        assert!(clauses::split(cmd2).is_empty());
+        let ent2 = subtasks::extract_entities(cmd2, &state, &kept, &[]);
+        assert_eq!(ent2.objects, vec!["pepsi"]);
+        assert_eq!(ent2.places, vec!["cabinet", "kitchen trash bin"]);
+        assert_eq!(ent2.trash_place.as_deref(), Some("kitchen trash bin"));
+        // Initial phase excludes trash bin as search source when cabinet is present!
+        let cands2 = subtasks::build_candidates(
+            subtasks::Phase::Initial,
+            &ent2,
+            &sps,
+            &state,
+            &HashSet::new(),
+        );
+        assert_eq!(cands2.len(), 1);
+        assert_eq!(cands2[0].place.as_deref(), Some("cabinet"));
+        let ranked2 = subtasks::rank_programs_for_goal(&cands2[0], &sps, &kept, &recs, &state);
+        mem1.command = cmd2.into();
+        mem1.tried_subtasks.clear();
+        let reply2 = mem1
+            .serve_ranked_subtask(subtasks::Phase::Initial, &cands2[0], ranked2, &state)
+            .await
+            .expect("instantiates pepsi at cabinet");
+        let dos2 = crate::speculation::do_nodes(&reply2["rtdl"]);
+        assert_eq!(dos2[1]["args"]["label"], json!("pepsi"));
+        assert_eq!(dos2[1]["args"]["region"], json!("kitchen"));
+
+        // Case 3: Post-pick placement into dynamically mapped trash bin ("bin" -> "kitchen trash bin").
+        let place_goal = subtasks::GoalCandidate {
+            family: subtasks::IntentFamily::Place,
+            description: "Go to 'kitchen trash bin' and place/dispose the held object there".into(),
+            object: Some("pepsi".into()),
+            place: Some("kitchen trash bin".into()),
+        };
+        let ranked3 = subtasks::rank_programs_for_goal(&place_goal, &sps, &kept, &recs, &state);
+        mem1.tried_subtasks.clear();
+        mem1.run.push(Segment {
+            contracts: vec!["robonix/service/navigation/navigate".into()],
+            signature: vec!["ok".into()],
+            ..Default::default()
+        });
+        let reply3 = mem1
+            .serve_ranked_subtask(subtasks::Phase::AfterPick, &place_goal, ranked3, &state)
+            .await
+            .expect("instantiates place at kitchen trash bin");
+        let dos3 = crate::speculation::do_nodes(&reply3["rtdl"]);
+        assert_eq!(dos3[1]["args"]["target"], json!("kitchen trash bin"));
+    }
+
+    #[test]
+    fn tightened_d3_risk_skips_variable_navigate_and_decays_stale_recovery() {
+        let mut mem = TaskMemory {
+            mode: Mode::Clauses,
+            command: "Navigate to the laundry then locate a fabric and take it and place it on the cooking table".into(),
+            task_id: "T1".into(),
+            messages: 1,
+            tau: 0.72,
+            aligned: vec![],
+            run: vec![],
+            outputs: HashMap::new(),
+            labels_for: HashMap::new(),
+            bound: HashMap::new(),
+            kept: vec![],
+            programs: vec![],
+            records: HashMap::new(),
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: vec![],
+            serving: false,
+            served_whole: false,
+            stopped: None,
+            whole_stopped: None,
+            refused: HashSet::new(),
+            tried: HashSet::new(),
+            served_clauses: HashSet::new(),
+            in_clause: None,
+            serving_clauses: vec![],
+            began_at: Some((0.0, 0.0)),
+            curate: true,
+            state_gate: true,
+            merge_clauses: true,
+            use_lessons: true,
+            use_recovery: true,
+            tried_recoveries: HashSet::new(),
+            after_d3: true,
+            overlap: true,
+            prefetch: None,
+            lessons: vec![],
+            recoveries: vec![Recovery {
+                failed_contract: "navigate".into(),
+                place: "laundry".into(),
+                command: "Navigate to the laundry".into(),
+                segment: Segment::default(),
+                when: 1.0,
+            }],
+            skip_after_fail: true,
+            d3_risk: true,
+            d3_hints: false,
+            d3_choose: false,
+            step_risks: vec![RiskStat {
+                contract: "place".into(),
+                place: "cooking table".into(),
+                failures: 1,
+                total: 1,
+            }],
+            failed_places: HashSet::from(["laundry".into()]),
+            subtask_mode: SubtaskMode::Off,
+            subtask_programs: Vec::new(),
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
+        };
+        let state = json!({
+            "places": [
+                {"id": "scene.region.laundry", "name": "laundry", "goal": goal(-4.0, -1.0)},
+                {"id": "scene.poi.cooking", "name": "cooking table", "goal": goal(0.3, -6.6)},
+                {"id": "scene.poi.start", "name": "instruction point", "goal": goal(0.0, 0.0)}
+            ],
+            "rooms_of": {"cooking table": "kitchen"},
+            "objects": {"laundry": []}
+        });
+        let plan = Plan {
+            plan_id: "p2".into(),
+            nodes: vec![
+                // Dynamic variable-goal navigate (from goal_near): MUST NOT get laundry 0.35 floor!
+                RtdlNode {
+                    node_kind: RTDL_DO,
+                    op_id: "op-nav-var".into(),
+                    call: Some(CapabilityCall {
+                        contract_id: "robonix/service/navigation/navigate".into(),
+                        args_json: r#"{"goal":{"var":"approach","path":["goal"]}}"#.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                // Return-home navigate (0,0): MUST NOT get laundry 0.35 floor!
+                RtdlNode {
+                    node_kind: RTDL_DO,
+                    op_id: "op-nav-home".into(),
+                    call: Some(CapabilityCall {
+                        contract_id: "robonix/service/navigation/navigate".into(),
+                        args_json: json!({"goal": goal(0.0, 0.0)}).to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                // Literal navigate to laundry: gets 0.35 bootstrap while emp_total < 3.
+                RtdlNode {
+                    node_kind: RTDL_DO,
+                    op_id: "op-nav-laundry".into(),
+                    call: Some(CapabilityCall {
+                        contract_id: "robonix/service/navigation/navigate".into(),
+                        args_json: json!({"goal": goal(-4.0, -1.0)}).to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                // Place at cooking table: MUST keep high failure floor (>= 0.5)!
+                RtdlNode {
+                    node_kind: RTDL_DO,
+                    op_id: "op-place-cook".into(),
+                    call: Some(CapabilityCall {
+                        contract_id: "robonix/skill/manipulation/place".into(),
+                        args_json: r#"{"target":"cooking table"}"#.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let g = mem.d3_guidance(&plan, &state).expect("guidance");
+        assert!(!g.op_failure_floors.contains_key("op-nav-var"));
+        assert!(!g.op_failure_floors.contains_key("op-nav-home"));
+        assert!(
+            g.op_failure_floors
+                .get("op-nav-laundry")
+                .copied()
+                .unwrap_or(0.0)
+                >= 0.35
+        );
+        assert!(
+            g.op_failure_floors
+                .get("op-place-cook")
+                .copied()
+                .unwrap_or(0.0)
+                >= 0.50
+        );
+        // Navigate recovery alone MUST NOT fabricate a stop_rate_floor!
+        assert_eq!(g.stop_rate_floor, 0.0);
+
+        // Once 5 clean laundry navigations accumulate, stale recovery floor decays to 0!
+        mem.step_risks.push(RiskStat {
+            contract: "navigate".into(),
+            place: "laundry".into(),
+            failures: 0,
+            total: 5,
+        });
+        let g2 = mem
+            .d3_guidance(&plan, &state)
+            .expect("guidance after decay");
+        assert!(!g2.op_failure_floors.contains_key("op-nav-laundry"));
+        assert!(
+            g2.op_failure_floors
+                .get("op-place-cook")
+                .copied()
+                .unwrap_or(0.0)
+                >= 0.50
+        );
+    }
+
+    #[tokio::test]
+    async fn subtask_pick_remaps_prior_find_op_id_and_refuses_when_missing() {
+        let find_reply = json!({
+            "content": "Finding pepsi.",
+            "rtdl": {
+                "op": "sequence",
+                "children": [
+                    {
+                        "op": "do",
+                        "op_id": "abcd-1",
+                        "cap": "nav2.navigation_navigate",
+                        "args": {"goal": goal(2.0, 1.0)}
+                    },
+                    {
+                        "op": "do",
+                        "op_id": "abcd-2",
+                        "cap": "scene.scene_find",
+                        "args": {"label": "pepsi", "region": "kitchen"}
+                    }
+                ]
+            },
+            "task_updates": []
+        });
+        let pick_reply = json!({
+            "content": "Picking pepsi.",
+            "rtdl": {
+                "op": "sequence",
+                "children": [
+                    {
+                        "op": "do",
+                        "op_id": "abcd-3", "bind": "near",
+                        "cap": "nav2.navigation_goal_near",
+                        "args": {"target": {"var": "abcd-2", "path": "objects.0.pose"}}
+                    },
+                    {
+                        "op": "do",
+                        "op_id": "abcd-4",
+                        "cap": "nav2.navigation_navigate",
+                        "args": {"goal": {"var": "near", "path": "goal"}}
+                    },
+                    {
+                        "op": "do",
+                        "op_id": "abcd-5",
+                        "cap": "manipulation.manipulation_pick",
+                        "args": {"object_id": {"var": "abcd-2", "path": "objects.0.id"}}
+                    }
+                ]
+            },
+            "task_updates": []
+        });
+        let ep = Episode {
+            command: "Move the pepsi from the kitchen to the table.".into(),
+            when: 100.0,
+            segments: vec![
+                Segment {
+                    reply: find_reply.to_string(),
+                    contracts: vec![
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/system/scene/find".into(),
+                    ],
+                    op_ids: vec!["abcd-1".into(), "abcd-2".into()],
+                    signature: vec!["ok".into(), "ok".into()],
+                    places: HashMap::from([
+                        ("kitchen".into(), (2.0, 1.0)),
+                        ("table".into(), (4.0, 1.0)),
+                    ]),
+                    robot: Some((0.0, 0.0)),
+                    ..Default::default()
+                },
+                Segment {
+                    reply: pick_reply.to_string(),
+                    contracts: vec![
+                        "robonix/service/navigation/goal_near".into(),
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/pick".into(),
+                    ],
+                    op_ids: vec!["abcd-3".into(), "abcd-4".into(), "abcd-5".into()],
+                    signature: vec!["ok".into(), "ok".into(), "ok".into()],
+                    places: HashMap::from([
+                        ("kitchen".into(), (2.0, 1.0)),
+                        ("table".into(), (4.0, 1.0)),
+                    ]),
+                    robot: Some((2.0, 1.0)),
+                    ..Default::default()
+                },
+            ],
+            subtasks: Vec::new(),
+        };
+        let kept = vec![ep];
+        let sps = subtasks::index_programs(&kept);
+        let recs = records(&[], &sps, &[]);
+        let mut mem = TaskMemory {
+            mode: Mode::Clauses,
+            command: "Move the cornflakes from the kitchen to the table.".into(),
+            task_id: "T1".into(),
+            messages: 1,
+            tau: 0.72,
+            aligned: vec![],
+            run: vec![],
+            outputs: HashMap::new(),
+            labels_for: HashMap::new(),
+            bound: HashMap::new(),
+            kept: kept.clone(),
+            programs: vec![],
+            records: recs.clone(),
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: vec![],
+            serving: false,
+            served_whole: false,
+            stopped: None,
+            whole_stopped: None,
+            refused: HashSet::new(),
+            tried: HashSet::new(),
+            served_clauses: HashSet::new(),
+            in_clause: None,
+            serving_clauses: vec![],
+            began_at: Some((0.0, 0.0)),
+            curate: true,
+            state_gate: true,
+            merge_clauses: true,
+            use_lessons: true,
+            use_recovery: true,
+            tried_recoveries: HashSet::new(),
+            after_d3: true,
+            overlap: true,
+            prefetch: None,
+            lessons: vec![],
+            recoveries: vec![],
+            skip_after_fail: true,
+            d3_risk: true,
+            d3_hints: true,
+            d3_choose: true,
+            step_risks: vec![],
+            failed_places: HashSet::new(),
+            subtask_mode: SubtaskMode::Only,
+            subtask_programs: sps.clone(),
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
+        };
+        let state = json!({
+            "places": {"kitchen": {"x": 2.0, "y": 1.0}, "table": {"x": 4.0, "y": 1.0}},
+            "rooms_of": {},
+            "objects": [{"id": "scene.object.0090", "label": "cornflakes", "place": "kitchen"}],
+            "robot": {"x": 2.0, "y": 1.0}
+        });
+        let goal_cand = subtasks::GoalCandidate {
+            family: subtasks::IntentFamily::Pick,
+            object: Some("cornflakes".into()),
+            place: None,
+            description: "Approach and pick up the located 'cornflakes'".into(),
+        };
+        let ranked = subtasks::rank_programs_for_goal(&goal_cand, &sps, &kept, &recs, &state);
+        assert!(!ranked.is_empty(), "expected a pick subtask candidate");
+
+        // Case 1: current run's find returned empty -> MUST refuse (never bind to non-ok find).
+        let now_find_reply = json!({
+            "content": "Find cornflakes.",
+            "rtdl": {
+                "op": "sequence",
+                "children": [
+                    {"op": "do", "op_id": "beef-1", "cap": "nav2.navigation_navigate", "args": {"goal": goal(2.0, 1.0)}},
+                    {"op": "do", "op_id": "beef-2", "cap": "scene.scene_find", "args": {"label": "cornflakes", "region": "kitchen"}}
+                ]
+            },
+            "task_updates": []
+        });
+        mem.run = vec![Segment {
+            reply: now_find_reply.to_string(),
+            contracts: vec![
+                "robonix/service/navigation/navigate".into(),
+                "robonix/system/scene/find".into(),
+            ],
+            op_ids: vec!["beef-1".into(), "beef-2".into()],
+            signature: vec!["ok".into(), "empty".into()],
+            ..Default::default()
+        }];
+        let refused = mem
+            .serve_ranked_subtask(
+                subtasks::Phase::AfterFind,
+                &goal_cand,
+                ranked.clone(),
+                &state,
+            )
+            .await;
+        assert!(
+            refused.is_none(),
+            "must refuse pick when prior find was empty"
+        );
+
+        // Case 2: current run's find succeeded -> remaps abcd-2 -> beef-2 and serves cleanly!
+        mem.tried_subtasks.clear();
+        mem.run[0].signature = vec!["ok".into(), "ok".into()];
+        mem.outputs.insert(
+            "beef-2".into(),
+            json!({"objects": [{"id": "scene.object.0090", "label": "cornflakes", "pose": {"x": 2.1, "y": 1.0}}]}).to_string(),
+        );
+        let served = mem
+            .serve_ranked_subtask(subtasks::Phase::AfterFind, &goal_cand, ranked, &state)
+            .await
+            .expect("pick subtask should remap abcd-2 -> beef-2");
+        let text = served["rtdl"].to_string();
+        assert!(text.contains("beef-2"), "expected beef-2 in {text}");
+        assert!(!text.contains("abcd-2"), "stale abcd-2 leaked into {text}");
     }
 }

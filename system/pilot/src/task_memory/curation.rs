@@ -2,11 +2,13 @@
 //! path), plus deterministic safety filtering, distilled lessons, and curated
 //! failure recoveries.
 
-use super::{Episode, Segment, clauses, log, nodes};
+use super::subtasks::{self, Slot, Subtask};
+use super::{Episode, Segment, clauses, log, nodes, norm_label, serves_alone};
 use crate::vlm::{Message, ReplyShape, VlmClient, VlmStreamItem};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -58,8 +60,17 @@ Respond ONLY with a valid JSON object:
   \"segments\": [{\"tree\": 0, \"keep_steps\": [0, 1]}],
   \"recoveries\": [{\"failed_tree\": 0, \"failed_step\": 2, \"failed_contract\": \"pick\", \"place\": \"dishwasher\", \"recovery_tree\": 1, \"recovery_steps\": [0, 1, 2]}],
   \"lessons\": [{\"scope\": \"place\", \"key\": \"dishwasher\", \"rule\": \"Approach with goal_near and navigate before pick at the dishwasher.\"}],
+  \"subtasks\": [
+    {\"intent\": \"find\", \"summary\": \"locate apple in kitchen\", \"slots\": [{\"role\": \"object\", \"value\": \"apple\"}, {\"role\": \"source\", \"value\": \"kitchen\"}], \"steps\": [{\"tree\": 0, \"steps\": [0, 1]}]},
+    {\"intent\": \"place\", \"summary\": \"place object on coffee table\", \"slots\": [{\"role\": \"target\", \"value\": \"coffee table\"}], \"steps\": [{\"tree\": 1, \"steps\": [0, 1]}]}
+  ],
   \"drop_reasons\": [\"...\"]
-}";
+}
+
+Rules for `subtasks` (optional, 0-4 parameterized reusable subtasks covering the kept segments):
+- Abstract the kept `ok` steps into self-contained subtasks independent of phrasing (`intent` in `\"find\"|\"pick\"|\"retrieve\"|\"place\"|\"deliver\"|\"go\"|\"interact\"|\"follow\"|\"return_home\"`).
+- List typed `slots` (`role` in `\"object\"|\"source\"|\"target\"|\"person\"|\"place\"`, lowercase concrete values; NEVER `scene.object.*` IDs or coordinates).
+- Reference ONLY kept `ok` step indices in `steps`: `[{\"tree\": <orig_tree_idx>, \"steps\": [<orig_step_idx>, ...]}]`.";
 
 /// A distilled, generalizable lesson extracted off-critical-path for
 /// conditioning future slow-model planning and D3 pre-planning.
@@ -104,7 +115,36 @@ pub(super) struct CuratorOutput {
     #[serde(default)]
     lessons: Vec<CuratedLesson>,
     #[serde(default)]
+    subtasks: Vec<CuratedSubtask>,
+    #[serde(default)]
     drop_reasons: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CuratedSubtask {
+    #[serde(default)]
+    intent: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    slots: Vec<CuratedSlot>,
+    #[serde(default)]
+    steps: Vec<CuratedSubtaskSteps>,
+}
+
+#[derive(Deserialize)]
+struct CuratedSlot {
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct CuratedSubtaskSteps {
+    tree: usize,
+    #[serde(default)]
+    steps: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +210,7 @@ pub(super) async fn curate_episode(vlm: VlmClient, episode: Episode) -> Curated 
                 "kept_segments": curated.episode.as_ref().map_or(0, |e| e.segments.len()),
                 "lessons": curated.lessons.len(),
                 "recoveries": curated.recoveries.len(),
+                "subtasks": curated.episode.as_ref().map_or(0, |e| e.subtasks.len()),
                 "drop_reasons": drop_reasons,
             }));
             curated
@@ -283,6 +324,7 @@ fn compact_args(args: Option<&Value>) -> String {
 /// Apply validated slow-model curation output with deterministic safety guards.
 pub(super) fn apply_curation(episode: &Episode, output: CuratorOutput) -> Curated {
     let mut kept_segments: Vec<Segment> = Vec::new();
+    let mut step_map: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
     let mut seen_trees: HashSet<usize> = HashSet::new();
     let mut prev_approached = false;
 
@@ -306,42 +348,52 @@ pub(super) fn apply_curation(episode: &Episode, output: CuratorOutput) -> Curate
                 continue;
             }
             let acting = clauses::acting_kinds(seg, &valid);
-            if matches!(acting.first().map(String::as_str), Some("pick" | "place"))
-                && !prev_approached
-            {
-                // Drop leading naked `pick` / `place` steps lacking a kept `navigate` precondition.
-                let trimmed: Vec<usize> = valid
-                    .into_iter()
-                    .skip_while(|&i| {
-                        matches!(
-                            clauses::kind_of(seg, i).as_str(),
-                            "pick" | "place" | "goal_near"
-                        )
-                    })
-                    .collect();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(sliced) = slice_segment(seg, &trimmed) {
-                    prev_approached = ends_with_nav(&sliced);
-                    kept_segments.push(sliced);
-                }
+            let final_steps =
+                if matches!(acting.first().map(String::as_str), Some("pick" | "place"))
+                    && !prev_approached
+                {
+                    // Drop leading naked `pick` / `place` steps lacking a kept `navigate` precondition.
+                    valid
+                        .into_iter()
+                        .skip_while(|&i| {
+                            matches!(
+                                clauses::kind_of(seg, i).as_str(),
+                                "pick" | "place" | "goal_near"
+                            )
+                        })
+                        .collect()
+                } else {
+                    valid
+                };
+            if final_steps.is_empty() {
                 continue;
             }
-            if let Some(sliced) = slice_segment(seg, &valid) {
+            if let Some(sliced) = slice_segment(seg, &final_steps) {
+                let kept_idx = kept_segments.len();
+                for (new_step, &orig_step) in final_steps.iter().enumerate() {
+                    step_map.insert((cur_seg.tree, orig_step), (kept_idx, new_step));
+                }
                 prev_approached = ends_with_nav(&sliced);
                 kept_segments.push(sliced);
             }
         }
     }
 
+    let curated_subtasks = extract_subtasks(&kept_segments, &step_map, output.subtasks);
     let recoveries = extract_recoveries(episode, output.recoveries);
     let lessons = extract_lessons(output.lessons, episode.when);
     let kept_steps: usize = kept_segments.iter().map(|s| s.contracts.len()).sum();
-    let curated_episode = (!kept_segments.is_empty()).then(|| Episode {
-        command: episode.command.clone(),
-        segments: kept_segments,
-        when: episode.when,
+    let curated_episode = (!kept_segments.is_empty()).then(|| {
+        let mut ep = Episode {
+            command: episode.command.clone(),
+            segments: kept_segments,
+            when: episode.when,
+            subtasks: curated_subtasks,
+        };
+        if ep.subtasks.is_empty() {
+            ep.subtasks = subtasks::extract_from_trace(&ep);
+        }
+        ep
     });
 
     Curated {
@@ -381,10 +433,15 @@ pub(super) fn prune_deterministic(episode: &Episode) -> Curated {
     }
 
     let kept_steps: usize = kept_segments.iter().map(|s| s.contracts.len()).sum();
-    let curated_episode = (!kept_segments.is_empty()).then(|| Episode {
-        command: episode.command.clone(),
-        segments: kept_segments,
-        when: episode.when,
+    let curated_episode = (!kept_segments.is_empty()).then(|| {
+        let mut ep = Episode {
+            command: episode.command.clone(),
+            segments: kept_segments,
+            when: episode.when,
+            subtasks: Vec::new(),
+        };
+        ep.subtasks = subtasks::extract_from_trace(&ep);
+        ep
     });
     Curated {
         episode: curated_episode,
@@ -528,6 +585,73 @@ fn extract_recoveries(episode: &Episode, items: Vec<CuratedRecovery>) -> Vec<Rec
                 when: episode.when,
             });
         }
+    }
+    out
+}
+
+fn extract_subtasks(
+    kept_segments: &[Segment],
+    step_map: &HashMap<(usize, usize), (usize, usize)>,
+    items: Vec<CuratedSubtask>,
+) -> Vec<Subtask> {
+    let mut out: Vec<Subtask> = Vec::new();
+    for item in items.into_iter().take(6) {
+        let Some(intent) = subtasks::normalize_intent(&item.intent) else {
+            continue;
+        };
+        let mut by_seg: HashMap<usize, Vec<usize>> = HashMap::new();
+        for group in item.steps {
+            for orig_step in group.steps {
+                if let Some(&(ks, kstep)) = step_map.get(&(group.tree, orig_step)) {
+                    by_seg.entry(ks).or_default().push(kstep);
+                }
+            }
+        }
+        let mut parts: Vec<(usize, Vec<usize>)> = by_seg.into_iter().collect();
+        parts.sort_by_key(|(ks, _)| *ks);
+        let mut valid_parts: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (ks, mut steps) in parts {
+            steps.sort_unstable();
+            steps.dedup();
+            if let Some(seg) = kept_segments.get(ks)
+                && !steps.is_empty()
+                && serves_alone(seg, &steps)
+            {
+                valid_parts.push((ks, steps));
+            }
+        }
+        if valid_parts.is_empty() {
+            continue;
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        for s in item.slots {
+            let Some(role) = subtasks::normalize_role(&s.role) else {
+                continue;
+            };
+            let val = norm_label(s.value.trim());
+            if val.is_empty()
+                || val.len() > 64
+                || val.contains("scene.object.")
+                || has_raw_coords(&val)
+            {
+                continue;
+            }
+            if !slots.iter().any(|e| e.role == role && e.value == val) {
+                slots.push(Slot { role, value: val });
+            }
+        }
+        let summary = item.summary.trim();
+        let summary = if summary.is_empty() || summary.len() > 100 {
+            intent.clone()
+        } else {
+            summary.to_string()
+        };
+        out.push(Subtask {
+            intent,
+            summary,
+            slots,
+            parts: valid_parts,
+        });
     }
     out
 }
