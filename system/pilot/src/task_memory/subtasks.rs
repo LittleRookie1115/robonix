@@ -89,6 +89,44 @@ const USER_CUES: &[&str] = &[
     "operator",
 ];
 
+/// The person names GPSR publishes to teams before the competition (RoboCup@Home
+/// Incheon 2026 `names/names.md`), the way it publishes objects and locations; names
+/// stored in kept episodes are added at run time.
+const KNOWN_PEOPLE: &[&str] = &[
+    "adel", "angel", "axel", "charlie", "jane", "jules", "morgan", "paris", "robin", "simone",
+];
+
+/// Conversational cues indicating a scene inspection / QA / counting / comparison command.
+const QA_CUES: &[&str] = &[
+    "how many",
+    "biggest",
+    "largest",
+    "smallest",
+    "thinnest",
+    "heaviest",
+    "lightest",
+    "tallest",
+    "widest",
+    "tell me what",
+    "tell me how",
+    "what is the",
+    "count",
+    "which object",
+    "which item",
+];
+
+/// Conversational cues indicating a meet / greet / person-interaction command.
+const MEET_CUES: &[&str] = &[
+    "salute",
+    "greet",
+    "meet",
+    "introduce",
+    "tell",
+    "say",
+    "talk",
+    "speak",
+];
+
 /// A typed entity slot bound in a parameterized [`Subtask`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(super) struct Slot {
@@ -139,10 +177,16 @@ pub(super) struct GroundedEntities {
     pub(super) places: Vec<String>,
     /// Concrete objects or category words mentioned (in order of appearance).
     pub(super) objects: Vec<String>,
+    /// Person names mentioned directly in the command line (in order of appearance).
+    pub(super) people: Vec<String>,
     /// Whether the command asks to deliver/bring something to the operator/user.
     pub(super) mentions_user: bool,
     /// Resolved map trash/bin place if disposal cues appeared.
     pub(super) trash_place: Option<String>,
+    /// Whether the command asks a visual QA / counting / size-comparison question.
+    pub(super) asks_qa: bool,
+    /// Whether the command asks to meet/greet/tell a named person.
+    pub(super) asks_meet: bool,
 }
 
 /// High-level execution phase inferred from `self.run` (completed steps so far).
@@ -152,6 +196,10 @@ pub(super) enum Phase {
     Initial,
     /// Located an object (`find` succeeded non-empty), not yet picked.
     AfterFind,
+    /// Located a person (`find(label="person")` succeeded), not yet verified/greeted.
+    AfterPersonFind,
+    /// Interacted with a person (`ask_name` succeeded), not yet back at start.
+    AfterMeet,
     /// Holding an object (`pick` succeeded), not yet placed/delivered.
     AfterPick,
     /// Already placed an object at a destination, not yet back at start.
@@ -165,6 +213,8 @@ impl Phase {
         match self {
             Self::Initial => "initial",
             Self::AfterFind => "after_find",
+            Self::AfterPersonFind => "after_person_find",
+            Self::AfterMeet => "after_meet",
             Self::AfterPick => "after_pick",
             Self::AfterPlace => "after_place",
             Self::Done => "done",
@@ -175,7 +225,7 @@ impl Phase {
 /// Intent family matched against stored [`SubtaskProgram`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IntentFamily {
-    /// Matches `"find"` or `"retrieve"`.
+    /// Matches `"find"` or `"retrieve"` (excluding person-only searches).
     Acquire,
     /// Matches `"pick"`.
     Pick,
@@ -183,6 +233,10 @@ pub(super) enum IntentFamily {
     Place,
     /// Matches `"deliver"`.
     Deliver,
+    /// Matches `"inspect"`, or generalizes `"find"` for cold-start physical QA inspection.
+    Inspect,
+    /// Matches `"interact"`/`"meet"`, or generalizes `"find"` for cold-start person location.
+    Meet,
     /// Matches `"go"`.
     Go,
     /// Matches `"return_home"`.
@@ -196,6 +250,8 @@ impl IntentFamily {
             Self::Pick => intent == "pick",
             Self::Place => intent == "place",
             Self::Deliver => intent == "deliver",
+            Self::Inspect => matches!(intent, "inspect" | "find"),
+            Self::Meet => matches!(intent, "interact" | "meet" | "find"),
             Self::Go => intent == "go",
             Self::ReturnHome => intent == "return_home",
         }
@@ -207,6 +263,8 @@ impl IntentFamily {
             Self::Pick => "pick",
             Self::Place => "place",
             Self::Deliver => "deliver",
+            Self::Inspect => "inspect",
+            Self::Meet => "meet",
             Self::Go => "go",
             Self::ReturnHome => "return_home",
         }
@@ -237,6 +295,7 @@ pub(super) fn normalize_intent(raw: &str) -> Option<String> {
         "deliver" | "give" | "handover" | "deliver to user" | "deliver user" => "deliver",
         "go" | "navigate" | "go to" | "move" => "go",
         "interact" | "meet" | "greet" | "speak" | "ask" | "interact person" => "interact",
+        "inspect" | "observe" | "examine" | "check" | "count" | "measure" | "look at" => "inspect",
         "follow" | "guide" | "follow guide" | "follow or guide" => "follow",
         "return" | "return home" | "go home" | "return to start" => "return_home",
         _ => return None,
@@ -334,10 +393,42 @@ pub(super) fn extract_from_trace(episode: &Episode) -> Vec<Subtask> {
                         continue;
                     }
                     if lbl == "person" {
+                        let has_later_ask = ((i + 1)..dos.len()).any(|j| {
+                            matches!(short_contract(&seg.contracts[j]), "ask_name" | "speak")
+                        });
+                        if has_later_ask {
+                            continue;
+                        }
+                        let slots = slots_for_group(&cur, &dos, seg, &places, cmd, "interact");
+                        groups.push(("interact".into(), std::mem::take(&mut cur), slots));
                         continue;
                     }
-                    let slots = slots_for_group(&cur, &dos, seg, &places, cmd, "find");
-                    groups.push(("find".into(), std::mem::take(&mut cur), slots));
+                    let has_later_snap = ((i + 1)..dos.len())
+                        .any(|j| short_contract(&seg.contracts[j]) == "snapshot");
+                    let seg_has_manip = seg
+                        .contracts
+                        .iter()
+                        .any(|c| matches!(short_contract(c), "pick" | "place" | "ask_name"));
+                    if has_later_snap && !seg_has_manip {
+                        continue;
+                    }
+                    let intent = if lbl.is_empty() && !seg_has_manip {
+                        "inspect"
+                    } else {
+                        "find"
+                    };
+                    let slots = slots_for_group(&cur, &dos, seg, &places, cmd, intent);
+                    groups.push((intent.into(), std::mem::take(&mut cur), slots));
+                }
+                "snapshot" => {
+                    let seg_has_manip = seg
+                        .contracts
+                        .iter()
+                        .any(|c| matches!(short_contract(c), "pick" | "place" | "ask_name"));
+                    if !seg_has_manip {
+                        let slots = slots_for_group(&cur, &dos, seg, &places, cmd, "inspect");
+                        groups.push(("inspect".into(), std::mem::take(&mut cur), slots));
+                    }
                 }
                 "pick" => {
                     let has_find = cur
@@ -544,6 +635,35 @@ fn slots_for_group(
                 push_slot("source", src);
             }
         }
+        "inspect" => {
+            let chosen = nav_place.as_deref().or(find_region.as_deref());
+            if let Some(target) = chosen {
+                push_slot("target", target);
+            }
+        }
+        "interact" | "meet" => {
+            let chosen = match (&nav_place, &find_region) {
+                (Some(np), Some(reg)) => {
+                    if contains_word(cmd, np) || !contains_word(cmd, reg) {
+                        Some(np.as_str())
+                    } else {
+                        Some(reg.as_str())
+                    }
+                }
+                (Some(np), None) => Some(np.as_str()),
+                (None, Some(reg)) => Some(reg.as_str()),
+                (None, None) => None,
+            };
+            if let Some(pl) = chosen {
+                push_slot("place", pl);
+            }
+            for &name in KNOWN_PEOPLE {
+                if contains_word(cmd, name) {
+                    push_slot("person", name);
+                    break;
+                }
+            }
+        }
         "go" => {
             if let Some(np) = nav_place {
                 push_slot("target", &np);
@@ -577,6 +697,16 @@ fn summarize_subtask(intent: &str, slots: &[Slot]) -> String {
             None => "place object".into(),
         },
         "deliver" => "deliver to user".into(),
+        "inspect" => match slot("target").or_else(|| slot("place")) {
+            Some(t) => format!("inspect {t}"),
+            None => "inspect place".into(),
+        },
+        "interact" | "meet" => match (slot("person"), slot("place").or_else(|| slot("source"))) {
+            (Some(p), Some(pl)) => format!("meet {p} in {pl}"),
+            (None, Some(pl)) => format!("find person in {pl}"),
+            (Some(p), None) => format!("meet {p}"),
+            (None, None) => "interact with person".into(),
+        },
         "go" => match slot("target").or_else(|| slot("place")) {
             Some(t) => format!("go to {t}"),
             None => "go".into(),
@@ -840,9 +970,38 @@ pub(super) fn extract_entities(
         }
     }
 
-    // 4. Operator/user delivery cues.
+    // 4. Named people mentioned directly in the command line.
+    let mut people_vocab: HashSet<String> = KNOWN_PEOPLE.iter().map(|s| (*s).to_string()).collect();
+    for ep in kept {
+        for st in &ep.subtasks {
+            for slot in &st.slots {
+                if slot.role == "person" {
+                    let np = norm_label(&slot.value);
+                    if !np.is_empty() && np != "person" && np != "operator" && np != "user" {
+                        people_vocab.insert(np);
+                    }
+                }
+            }
+        }
+    }
+    let mut people_hits: Vec<(usize, String)> = Vec::new();
+    for person in people_vocab {
+        for (s, _) in occurrences(cmd, &person) {
+            people_hits.push((s, person.clone()));
+        }
+    }
+    people_hits.sort_by_key(|(pos, _)| *pos);
+    for (_, person) in people_hits {
+        if !out.people.contains(&person) {
+            out.people.push(person);
+        }
+    }
+
+    // 5. Operator/user delivery, QA inspection, and person-meeting cues.
     out.mentions_user =
         USER_CUES.iter().any(|cue| contains_word(cmd, cue)) || contains_word(cmd, "me");
+    out.asks_qa = QA_CUES.iter().any(|cue| contains_word(cmd, cue));
+    out.asks_meet = !out.people.is_empty() && MEET_CUES.iter().any(|cue| contains_word(cmd, cue));
 
     out
 }
@@ -897,6 +1056,9 @@ fn rooms_for_places(places: &[String], state: &Value) -> HashSet<String> {
 /// Infer the current turn's execution phase from finished steps in `run`.
 pub(super) fn infer_phase(run: &[Segment], state: &Value, began_at: Option<Point>) -> Phase {
     let mut has_found = false;
+    let mut has_person_find = false;
+    let mut has_asked_name = false;
+    let mut has_snapshot = false;
     let mut has_picked = false;
     let mut has_placed = false;
     let mut placed_at_home = false;
@@ -914,10 +1076,14 @@ pub(super) fn infer_phase(run: &[Segment], state: &Value, began_at: Option<Point
                         .get(i)
                         .and_then(|n| n["args"]["label"].as_str())
                         .is_some_and(|l| norm_label(l) == "person");
-                    if !is_person {
+                    if is_person {
+                        has_person_find = true;
+                    } else {
                         has_found = true;
                     }
                 }
+                "ask_name" => has_asked_name = true,
+                "snapshot" => has_snapshot = true,
                 "pick" => has_picked = true,
                 "place" => {
                     has_placed = true;
@@ -940,18 +1106,26 @@ pub(super) fn infer_phase(run: &[Segment], state: &Value, began_at: Option<Point
         }
     }
 
+    let at_home =
+        began_at.is_some_and(|b| robot_at(state).is_some_and(|r| distance(r, b) <= HOME_M));
     if has_placed {
-        let at_home = placed_at_home
-            || began_at.is_some_and(|b| robot_at(state).is_some_and(|r| distance(r, b) <= HOME_M));
-        if at_home {
+        if placed_at_home || at_home {
             Phase::Done
         } else {
             Phase::AfterPlace
         }
     } else if has_picked {
         Phase::AfterPick
-    } else if has_found {
+    } else if has_asked_name {
+        if at_home {
+            Phase::Done
+        } else {
+            Phase::AfterMeet
+        }
+    } else if has_found || has_snapshot {
         Phase::AfterFind
+    } else if has_person_find {
+        Phase::AfterPersonFind
     } else {
         Phase::Initial
     }
@@ -975,7 +1149,39 @@ pub(super) fn build_candidates(
 
     match phase {
         Phase::Initial => {
-            if !entities.objects.is_empty() && has_intent(IntentFamily::Acquire) {
+            if entities.asks_qa && !entities.places.is_empty() && has_intent(IntentFamily::Inspect)
+            {
+                for pl in entities.places.iter().take(2) {
+                    out.push(GoalCandidate {
+                        family: IntentFamily::Inspect,
+                        description: format!(
+                            "Go to '{pl}' and capture a close-up image to inspect objects there before answering"
+                        ),
+                        object: None,
+                        place: Some(pl.clone()),
+                    });
+                }
+            }
+            if entities.asks_meet
+                && !entities.places.is_empty()
+                && !entities.people.is_empty()
+                && has_intent(IntentFamily::Meet)
+            {
+                for person in entities.people.iter().take(2) {
+                    for pl in entities.places.iter().take(2) {
+                        out.push(GoalCandidate {
+                            family: IntentFamily::Meet,
+                            description: format!("Go to '{pl}' and locate/meet '{person}'"),
+                            object: None,
+                            place: Some(pl.clone()),
+                        });
+                    }
+                }
+            }
+            if !entities.objects.is_empty()
+                && !entities.asks_qa
+                && has_intent(IntentFamily::Acquire)
+            {
                 let mut candidate_places: Vec<String> = entities
                     .places
                     .iter()
@@ -1020,7 +1226,8 @@ pub(super) fn build_candidates(
                         });
                     }
                 }
-            } else if entities.objects.is_empty()
+            } else if out.is_empty()
+                && entities.objects.is_empty()
                 && !entities.places.is_empty()
                 && has_intent(IntentFamily::Go)
             {
@@ -1032,6 +1239,29 @@ pub(super) fn build_candidates(
                         place: Some(pl.clone()),
                     });
                 }
+            }
+        }
+        Phase::AfterPersonFind => {
+            if !entities.people.is_empty() && has_intent(IntentFamily::Meet) {
+                let person = &entities.people[0];
+                out.push(GoalCandidate {
+                    family: IntentFamily::Meet,
+                    description: format!(
+                        "Approach the located person and verify whether they are '{person}'"
+                    ),
+                    object: None,
+                    place: entities.places.first().cloned(),
+                });
+            }
+        }
+        Phase::AfterMeet => {
+            if has_intent(IntentFamily::ReturnHome) {
+                out.push(GoalCandidate {
+                    family: IntentFamily::ReturnHome,
+                    description: "Return to the instruction point".into(),
+                    object: None,
+                    place: None,
+                });
             }
         }
         Phase::AfterFind => {
@@ -1059,8 +1289,27 @@ pub(super) fn build_candidates(
                     });
                 }
             }
+            if !entities.people.is_empty() && has_intent(IntentFamily::Meet) {
+                let person = &entities.people[0];
+                let dest_places: Vec<&String> = if entities.places.len() >= 2 {
+                    entities.places.iter().skip(1).take(2).collect()
+                } else {
+                    entities.places.iter().take(2).collect()
+                };
+                for pl in dest_places {
+                    out.push(GoalCandidate {
+                        family: IntentFamily::Meet,
+                        description: format!(
+                            "Go to '{pl}' and locate '{person}' to deliver the held object"
+                        ),
+                        object: None,
+                        place: Some(pl.clone()),
+                    });
+                }
+            }
             if has_intent(IntentFamily::Deliver)
-                && (entities.mentions_user || entities.places.len() <= 1)
+                && (entities.mentions_user
+                    || (entities.places.len() <= 1 && entities.people.is_empty()))
             {
                 out.push(GoalCandidate {
                     family: IntentFamily::Deliver,
@@ -1104,7 +1353,7 @@ pub(super) async fn select_goal_with_t1(
     criteria.insert(
         "none".into(),
         json!(
-            "None of the above fit the next required step (e.g., counting, describing, answering a question, speaking, meeting/following a person, wrong entity role, or an unsupported task)"
+            "None of the above fit the next required step (e.g., wrong entity or place role, following a moving person, the live observation needed to answer is already in hand, or an unsupported task)"
         ),
     );
     let completed: Vec<String> = run
@@ -1124,7 +1373,7 @@ pub(super) async fn select_goal_with_t1(
     });
     let question = json!({
         "type": "choice",
-        "instructions": "Select the single next subtask (with exact object and location role) that directly advances the user's command from its current phase. Choose 'none' if the command asks for a different action (such as counting, answering, describing, greeting, following), if the object/place role is swapped, or if none fit cleanly.",
+        "instructions": "Select the single next physical subtask (with exact object, person, and location role) that directly advances the user's command from its current phase. For QA/counting/comparison commands at the initial phase, select going to the named place to inspect/observe it first; for meeting/greeting commands at the initial phase, select going to the named place to locate/meet the person first. Choose 'none' if the entity/place role is swapped, if the needed observation is already available, or if none fit cleanly.",
         "criteria": criteria,
     });
     let key =
@@ -1145,14 +1394,85 @@ pub(super) fn rank_programs_for_goal(
     state: &Value,
 ) -> Vec<(usize, Spans, Vec<String>)> {
     // Rank tuple (ascending sort = best first):
-    // (granularity_penalty, place_changed, Reverse(score_micros), spans.len(), prefer_steps_penalty, Reverse(episode))
-    type Rank = (u8, u8, Reverse<u64>, usize, u8, Reverse<usize>);
+    // (intent_penalty, granularity_penalty, place_changed, Reverse(score_micros), spans.len(), prefer_steps_penalty, Reverse(episode))
+    type Rank = (u8, u8, u8, Reverse<u64>, usize, u8, Reverse<usize>);
     let mut ranked: Vec<(Rank, usize, Spans, Vec<String>)> = Vec::new();
 
     for (idx, prog) in programs.iter().enumerate() {
         if !goal.family.matches(&prog.intent) {
             continue;
         }
+        let episode = &episodes[prog.episode];
+        let prog_caps: Vec<&str> = prog
+            .parts
+            .iter()
+            .flat_map(|(seg_idx, steps)| {
+                episode
+                    .segments
+                    .get(*seg_idx)
+                    .into_iter()
+                    .flat_map(move |seg| {
+                        steps
+                            .iter()
+                            .filter_map(move |&i| seg.contracts.get(i).map(|c| short_contract(c)))
+                    })
+            })
+            .collect();
+        let has_cap = |k: &str| prog_caps.contains(&k);
+        let has_forbidden_for_nav = has_cap("pick") || has_cap("place") || has_cap("run_command");
+        let intent_penalty: u8 = match goal.family {
+            IntentFamily::Inspect => {
+                if has_forbidden_for_nav || has_cap("ask_name") || !has_cap("navigate") {
+                    continue;
+                }
+                if !(has_cap("find") || has_cap("snapshot")) {
+                    continue;
+                }
+                u8::from(prog.intent != "inspect")
+            }
+            IntentFamily::Meet => {
+                if has_forbidden_for_nav {
+                    continue;
+                }
+                let wants_verify = goal.description.contains("verify whether");
+                if wants_verify {
+                    if !has_cap("ask_name") {
+                        continue;
+                    }
+                    0
+                } else {
+                    if !has_cap("navigate") || !has_cap("find") || has_cap("ask_name") {
+                        continue;
+                    }
+                    u8::from(!matches!(prog.intent.as_str(), "interact" | "meet"))
+                }
+            }
+            IntentFamily::Acquire => {
+                // Do not let object acquisition reuse a person-search template.
+                let is_person_find = prog.parts.iter().any(|(seg_idx, steps)| {
+                    episode.segments.get(*seg_idx).is_some_and(|seg| {
+                        let Ok(reply) = serde_json::from_str::<Value>(&seg.reply) else {
+                            return false;
+                        };
+                        let dos = crate::speculation::do_nodes(&reply["rtdl"]);
+                        steps.iter().any(|&i| {
+                            seg.contracts
+                                .get(i)
+                                .is_some_and(|c| short_contract(c) == "find")
+                                && dos
+                                    .get(i)
+                                    .and_then(|n| n["args"]["label"].as_str())
+                                    .is_some_and(|l| norm_label(l) == "person")
+                        })
+                    })
+                });
+                if is_person_find {
+                    continue;
+                }
+                0
+            }
+            _ => 0,
+        };
         // Reliability check (shared with `Record` accounting).
         let anywhere = records.get(&prog.shape).copied().unwrap_or_default();
         let target_place_key = goal.place.as_deref().unwrap_or("");
@@ -1174,7 +1494,6 @@ pub(super) fn rank_programs_for_goal(
         }
         let score = anywhere.score_at(here);
 
-        let episode = &episodes[prog.episode];
         let mut spans: Spans = Vec::new();
         let mut extra_places: Vec<String> = Vec::new();
         let mut granularity_penalty: u8 = 0;
@@ -1193,8 +1512,10 @@ pub(super) fn rank_programs_for_goal(
                 .find(|s| matches!(s.role.as_str(), "source" | "target" | "place"))
                 .map(|s| norm_label(&s.value));
             let Some(old_norm) = old_place else {
-                // `pick` does not require a place slot if navigating directly to object.
-                if goal.family != IntentFamily::Pick {
+                // `pick` and `AfterPersonFind` verify-name do not require a place slot.
+                let verify_person = goal.family == IntentFamily::Meet
+                    && goal.description.contains("verify whether");
+                if goal.family != IntentFamily::Pick && !verify_person {
                     continue;
                 }
                 let ok_spans = build_object_spans(goal, prog, episode, &mut spans);
@@ -1203,7 +1524,15 @@ pub(super) fn rank_programs_for_goal(
                 }
                 let score_key = Reverse((score * 1e6) as u64);
                 ranked.push((
-                    (1, 0, score_key, spans.len(), 0, Reverse(prog.episode)),
+                    (
+                        intent_penalty,
+                        1,
+                        0,
+                        score_key,
+                        spans.len(),
+                        0,
+                        Reverse(prog.episode),
+                    ),
                     idx,
                     spans,
                     extra_places,
@@ -1269,6 +1598,7 @@ pub(super) fn rank_programs_for_goal(
         let score_key = Reverse((score * 1e6) as u64);
         ranked.push((
             (
+                intent_penalty,
                 granularity_penalty,
                 place_changed,
                 score_key,
@@ -1300,7 +1630,12 @@ fn build_object_spans(
     };
     if matches!(
         goal.family,
-        IntentFamily::Place | IntentFamily::Deliver | IntentFamily::ReturnHome | IntentFamily::Go
+        IntentFamily::Place
+            | IntentFamily::Deliver
+            | IntentFamily::Inspect
+            | IntentFamily::Meet
+            | IntentFamily::ReturnHome
+            | IntentFamily::Go
     ) {
         // Placing/delivering acts on the currently held object; do not rewrite place targets
         // with object spans unless the sliced tree itself explicitly names a kept object.

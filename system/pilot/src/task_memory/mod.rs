@@ -1508,7 +1508,12 @@ impl TaskMemory {
             if tree["op"] != "sequence" {
                 tree = json!({"op": "sequence", "children": [tree]});
             }
-            if self.state_gate && self.run.is_empty() {
+            adapt_subtask_tree_for_goal(&mut tree, goal);
+            let run_fast_gate = !matches!(
+                goal.family,
+                subtasks::IntentFamily::Inspect | subtasks::IntentFamily::Meet
+            );
+            if self.state_gate && self.run.is_empty() && run_fast_gate {
                 let local_rec = goal
                     .place
                     .as_deref()
@@ -1545,6 +1550,11 @@ impl TaskMemory {
             };
             match self.instantiate(&source, state).await {
                 Ok((mut reply, bound)) => {
+                    if goal.family == subtasks::IntentFamily::Inspect
+                        && let Some(place) = goal.place.as_deref()
+                    {
+                        bind_inspect_nav_goal(&mut reply["rtdl"], place, state);
+                    }
                     reply["content"] = json!(format!("Next: {}.", goal.description));
                     reply["rtdl_description"] = json!(goal.description);
                     reply["rtdl"]["description"] = json!(goal.description);
@@ -2044,7 +2054,8 @@ impl TaskMemory {
             !kinds.is_empty() && !contains_word(clauses::command_line(&episode.command), label)
         };
         let foreign = labels_named(&reply, &now).into_iter().find(|label| {
-            label != "person"
+            !label.is_empty()
+                && label != "person"
                 && !contains_word(&said, label)
                 && !picked.contains(label)
                 && !found.contains(label)
@@ -3743,6 +3754,168 @@ fn own_names(
 
 /// The string values of `value` its steps act on: [`put_in`]'s, without the
 /// planner's descriptions of them.
+/// Adapt a sliced subtask RTDL tree when generalizing across task families
+/// (e.g. turning a prior object `find` tree into a live QA `inspect` tree with
+/// empty label + `camera_snapshot`, or into a `meet` tree searching for `"person"`).
+fn adapt_subtask_tree_for_goal(tree: &mut Value, goal: &subtasks::GoalCandidate) {
+    fn collect_refs_excluding_find(node: &Value, refs: &mut HashSet<String>) {
+        if let Some(obj) = node.as_object() {
+            if crate::expression::is_reference(obj) {
+                if let Some(v) = obj.get("var").and_then(Value::as_str) {
+                    refs.insert(v.to_string());
+                }
+                return;
+            }
+            let cap = obj.get("cap").and_then(Value::as_str).unwrap_or("");
+            if cap.ends_with("find") {
+                return;
+            }
+            for v in obj.values() {
+                collect_refs_excluding_find(v, refs);
+            }
+        } else if let Some(arr) = node.as_array() {
+            for v in arr {
+                collect_refs_excluding_find(v, refs);
+            }
+        }
+    }
+
+    fn strip_unreferenced_find(node: &mut Value, refs: &HashSet<String>, has_snapshot: &mut bool) {
+        if let Some(obj) = node.as_object_mut() {
+            let cap = obj.get("cap").and_then(Value::as_str).unwrap_or("");
+            if cap.ends_with("snapshot") {
+                *has_snapshot = true;
+            }
+            if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+                children.retain(|ch| {
+                    let c_cap = ch.get("cap").and_then(Value::as_str).unwrap_or("");
+                    if !c_cap.ends_with("find") {
+                        return true;
+                    }
+                    ch.get("bind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|b| refs.contains(b))
+                });
+                for ch in children {
+                    strip_unreferenced_find(ch, refs, has_snapshot);
+                }
+            }
+            for key in ["then", "else", "body", "try", "fallback"] {
+                if let Some(sub) = obj.get_mut(key) {
+                    strip_unreferenced_find(sub, refs, has_snapshot);
+                }
+            }
+        }
+    }
+
+    fn visit_find(node: &mut Value, new_label: &str, new_desc: &str) {
+        if let Some(obj) = node.as_object_mut() {
+            let cap = obj.get("cap").and_then(Value::as_str).unwrap_or("");
+            if cap.ends_with("find")
+                && let Some(args) = obj.get_mut("args").and_then(Value::as_object_mut)
+            {
+                args.insert("label".into(), json!(new_label));
+                obj.insert("description".into(), json!(new_desc));
+            }
+            if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+                for ch in children {
+                    visit_find(ch, new_label, new_desc);
+                }
+            }
+            for key in ["then", "else", "body", "try", "fallback"] {
+                if let Some(sub) = obj.get_mut(key) {
+                    visit_find(sub, new_label, new_desc);
+                }
+            }
+        }
+    }
+
+    match goal.family {
+        subtasks::IntentFamily::Inspect => {
+            // Pure visual inspection (`navigate -> camera_snapshot`): do NOT run
+            // open-vocabulary `scene_find(label="")`, which can inject transient
+            // YOLOE false-positive labels/sizes that mislead QA comparisons.
+            let place = goal.place.as_deref().unwrap_or("target");
+            let mut refs = HashSet::new();
+            collect_refs_excluding_find(tree, &mut refs);
+            let mut has_snapshot = false;
+            strip_unreferenced_find(tree, &refs, &mut has_snapshot);
+            if !has_snapshot
+                && let Some(children) = tree.get_mut("children").and_then(Value::as_array_mut)
+            {
+                children.push(json!({
+                    "op": "do",
+                    "op_id": 0,
+                    "description": format!("Capture close-up image at {place} for visual inspection"),
+                    "cap": "tiago_camera.camera_snapshot",
+                    "args": {}
+                }));
+            }
+        }
+        subtasks::IntentFamily::Meet if !goal.description.contains("verify whether") => {
+            let place = goal.place.as_deref().unwrap_or("room");
+            visit_find(tree, "person", &format!("Locate person in {place}"));
+        }
+        _ => {}
+    }
+}
+
+/// For `Inspect` subtasks, bind the navigation step directly to the exact
+/// registered goal pose of `place` in `state["places"]` (e.g. facing the
+/// dishwasher/cabinet/coffee-table tabletop), rather than stopping at the parent
+/// room's center when reusing a room-level prior.
+fn bind_inspect_nav_goal(tree: &mut Value, place: &str, state: &Value) {
+    let Some(exact_goal) = state["places"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            p["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(place))
+                && p["goal"].is_object()
+        })
+        .map(|p| p["goal"].clone())
+    else {
+        return;
+    };
+
+    fn replace_nav(node: &mut Value, place: &str, goal: &Value, replaced: &mut bool) {
+        if let Some(obj) = node.as_object_mut() {
+            let cap = obj.get("cap").and_then(Value::as_str).unwrap_or("");
+            if cap.ends_with("navigate")
+                && let Some(args) = obj.get_mut("args").and_then(Value::as_object_mut)
+            {
+                args.insert("goal".into(), goal.clone());
+                obj.insert(
+                    "description".into(),
+                    json!(format!("Navigate to the registered {place} viewpoint")),
+                );
+                *replaced = true;
+            }
+            if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+                for ch in children.iter_mut() {
+                    replace_nav(ch, place, goal, replaced);
+                }
+                if *replaced {
+                    children.retain(|ch| {
+                        let c_cap = ch.get("cap").and_then(Value::as_str).unwrap_or("");
+                        !c_cap.ends_with("goal_region")
+                    });
+                }
+            }
+            for key in ["then", "else", "body", "try", "fallback"] {
+                if let Some(sub) = obj.get_mut(key) {
+                    replace_nav(sub, place, goal, replaced);
+                }
+            }
+        }
+    }
+
+    let mut replaced = false;
+    replace_nav(tree, place, &exact_goal, &mut replaced);
+}
+
 fn world_text<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     match value {
         Value::String(text) if !text.starts_with("scene.") => out.push(text),
@@ -8000,5 +8173,409 @@ mod tests {
         let text = served["rtdl"].to_string();
         assert!(text.contains("beef-2"), "expected beef-2 in {text}");
         assert!(!text.contains("abcd-2"), "stale abcd-2 leaked into {text}");
+    }
+
+    fn make_test_subtask_mem(
+        command: &str,
+        kept: Vec<Episode>,
+        sps: Vec<subtasks::SubtaskProgram>,
+    ) -> TaskMemory {
+        TaskMemory {
+            mode: Mode::Clauses,
+            command: command.into(),
+            task_id: "T1".into(),
+            messages: 1,
+            tau: 0.72,
+            aligned: vec![],
+            run: vec![],
+            outputs: HashMap::new(),
+            labels_for: HashMap::new(),
+            bound: HashMap::new(),
+            kept,
+            programs: vec![],
+            records: HashMap::new(),
+            chosen: HashMap::new(),
+            serving_program: None,
+            served_programs: vec![],
+            serving: false,
+            served_whole: false,
+            stopped: None,
+            whole_stopped: None,
+            refused: HashSet::new(),
+            tried: HashSet::new(),
+            served_clauses: HashSet::new(),
+            in_clause: None,
+            serving_clauses: vec![],
+            began_at: Some((0.0, 0.0)),
+            curate: true,
+            state_gate: true,
+            merge_clauses: true,
+            use_lessons: true,
+            use_recovery: true,
+            tried_recoveries: HashSet::new(),
+            after_d3: true,
+            overlap: true,
+            prefetch: None,
+            lessons: vec![],
+            recoveries: vec![],
+            skip_after_fail: true,
+            d3_risk: true,
+            d3_hints: true,
+            d3_choose: true,
+            step_risks: vec![],
+            failed_places: HashSet::new(),
+            subtask_mode: SubtaskMode::Only,
+            subtask_programs: sps,
+            tried_subtasks: HashSet::new(),
+            served_subtask_phases: HashSet::new(),
+            serving_subtask_phase: None,
+            serving_subtask_shape: None,
+            served_subtask_shapes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn curation_preserves_snapshot_on_qa_episodes_but_strips_on_manipulation() {
+        let mut places = HashMap::new();
+        places.insert("cooking table".into(), (1.97, -3.79));
+        let qa_seg = Segment {
+            reply: json!({
+                "content": "Inspect cooking table",
+                "rtdl": {
+                    "op": "sequence",
+                    "children": [
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 1.97, "y": -3.79, "z": 0.0}}}}},
+                        {"op": "do", "cap": "scene.scene_find", "args": {"label": "", "region": "kitchen"}},
+                        {"op": "do", "cap": "tiago_camera.camera_snapshot", "args": {}}
+                    ]
+                }
+            }).to_string(),
+            contracts: vec![
+                "robonix/service/navigation/navigate".into(),
+                "robonix/system/scene/find".into(),
+                "robonix/primitive/camera/snapshot".into(),
+            ],
+            signature: vec!["ok".into(), "ok".into(), "ok".into()],
+            places: places.clone(),
+            labels: HashMap::new(),
+            robot: Some((0.0, 0.0)),
+            ..Segment::default()
+        };
+        let qa_ep = Episode {
+            command: "Tell me what is the biggest cleaning supply on the cooking table".into(),
+            segments: vec![qa_seg],
+            when: 1.0,
+            subtasks: Vec::new(),
+        };
+        let curated_qa = curation::prune_deterministic(&qa_ep);
+        let kept_qa = curated_qa.episode.expect("QA episode kept");
+        assert_eq!(
+            kept_qa.segments[0].contracts.len(),
+            3,
+            "snapshot kept on QA"
+        );
+        assert!(
+            kept_qa.subtasks.iter().any(|s| s.intent == "inspect"),
+            "QA episode extracts inspect subtask: {:?}",
+            kept_qa.subtasks
+        );
+
+        let manip_seg = Segment {
+            reply: json!({
+                "content": "Approach and pick",
+                "rtdl": {
+                    "op": "sequence",
+                    "children": [
+                        {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 1.97, "y": -3.79, "z": 0.0}}}}},
+                        {"op": "do", "cap": "tiago_camera.camera_snapshot", "args": {}},
+                        {"op": "do", "cap": "manipulation.manipulation_pick", "args": {"object": "sponge"}}
+                    ]
+                }
+            }).to_string(),
+            contracts: vec![
+                "robonix/service/navigation/navigate".into(),
+                "robonix/primitive/camera/snapshot".into(),
+                "robonix/skill/manipulation/pick".into(),
+            ],
+            signature: vec!["ok".into(), "ok".into(), "ok".into()],
+            places,
+            labels: HashMap::new(),
+            robot: Some((0.0, 0.0)),
+            ..Segment::default()
+        };
+        let manip_ep = Episode {
+            command: "Get a sponge from the cooking table".into(),
+            segments: vec![manip_seg],
+            when: 2.0,
+            subtasks: Vec::new(),
+        };
+        let curated_m = curation::prune_deterministic(&manip_ep);
+        let kept_m = curated_m.episode.expect("manip episode kept");
+        assert_eq!(
+            kept_m.segments[0].contracts.len(),
+            2,
+            "snapshot still stripped on manipulation"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa_inspect_and_people_meet_reuse_object_priors_and_third_person_deliver() {
+        let state = json!({
+            "robot": {"x": 0.0, "y": 0.0},
+            "places": [
+                {"name": "kitchen", "id": "scene.region.k", "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 1.5, "y": -3.0, "z": 0.0}}}},
+                {"name": "laundry", "id": "scene.region.l", "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": -3.0, "y": 3.0, "z": 0.0}}}},
+                {"name": "living room", "id": "scene.region.lr", "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": -2.5, "y": -3.0, "z": 0.0}}}},
+                {"name": "cabinet", "id": "scene.region.cab", "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 0.9, "y": -0.3, "z": 0.0}}}},
+                {"name": "dishwasher", "id": "scene.region.dw", "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 3.5, "y": -3.8, "z": 0.0}}}},
+                {"name": "coffee table", "id": "scene.region.ct", "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": -0.6, "y": -3.8, "z": 0.0}}}}
+            ],
+            "rooms_of": {
+                "cabinet": "kitchen",
+                "dishwasher": "kitchen",
+                "coffee table": "living room"
+            },
+            "objects": {
+                "kitchen": [{"id": "scene.object.1", "label": "red_bull"}, {"id": "scene.object.2", "label": "plate"}],
+                "living room": [{"id": "scene.object.3", "label": "cornflakes"}]
+            }
+        });
+        let mut places_map = HashMap::new();
+        places_map.insert("kitchen".into(), (1.5, -3.0));
+        places_map.insert("laundry".into(), (-3.0, 3.0));
+        places_map.insert("living room".into(), (-2.5, -3.0));
+        places_map.insert("cabinet".into(), (0.9, -0.3));
+        places_map.insert("dishwasher".into(), (3.5, -3.8));
+        places_map.insert("coffee table".into(), (-0.6, -3.8));
+
+        let ep_furn = Episode {
+            command: "You are at the instruction point:\nGet a red bull from the cabinet and give it to me".into(),
+            segments: vec![Segment {
+                reply: json!({
+                    "content": "Go to cabinet",
+                    "rtdl": {
+                        "op": "sequence",
+                        "children": [
+                            {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 0.9, "y": -0.3, "z": 0.0}}}}},
+                            {"op": "do", "cap": "scene.scene_find", "args": {"label": "red_bull", "region": "kitchen"}}
+                        ]
+                    }
+                }).to_string(),
+                contracts: vec!["robonix/service/navigation/navigate".into(), "robonix/system/scene/find".into()],
+                signature: vec!["ok".into(), "ok".into()],
+                places: places_map.clone(),
+                labels: HashMap::new(),
+                robot: Some((0.0, 0.0)),
+                ..Segment::default()
+            }],
+            when: 1.0,
+            subtasks: Vec::new(),
+        };
+        let ep_room = Episode {
+            command: "You are at the instruction point:\nNavigate to the kitchen then locate a dish and take it and bring it to me".into(),
+            segments: vec![Segment {
+                reply: json!({
+                    "content": "Go to kitchen",
+                    "rtdl": {
+                        "op": "sequence",
+                        "children": [
+                            {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 1.5, "y": -3.0, "z": 0.0}}}}},
+                            {"op": "do", "cap": "scene.scene_find", "args": {"label": "cup", "region": "kitchen"}}
+                        ]
+                    }
+                }).to_string(),
+                contracts: vec!["robonix/service/navigation/navigate".into(), "robonix/system/scene/find".into()],
+                signature: vec!["ok".into(), "ok".into()],
+                places: places_map,
+                labels: HashMap::new(),
+                robot: Some((0.0, 0.0)),
+                ..Segment::default()
+            }],
+            when: 2.0,
+            subtasks: Vec::new(),
+        };
+
+        let kept = vec![ep_furn, ep_room];
+        let sps = subtasks::index_programs(&kept);
+        let recs = HashMap::new();
+
+        // 1. QA Inspect cross-room (cabinet in kitchen -> coffee table in living room)
+        let cmd_qa = "You are at the instruction point:\nTell me what is the thinnest object on the coffee table";
+        let ent_qa = subtasks::extract_entities(cmd_qa, &state, &kept, &[]);
+        assert!(ent_qa.asks_qa);
+        assert_eq!(ent_qa.places, vec!["coffee table"]);
+        let cands_qa = subtasks::build_candidates(
+            subtasks::Phase::Initial,
+            &ent_qa,
+            &sps,
+            &state,
+            &HashSet::new(),
+        );
+        let inspect_goal = cands_qa
+            .iter()
+            .find(|c| c.family == subtasks::IntentFamily::Inspect)
+            .expect("QA inspect candidate");
+        let ranked_qa = subtasks::rank_programs_for_goal(inspect_goal, &sps, &kept, &recs, &state);
+        assert!(!ranked_qa.is_empty(), "QA inspect matched furniture prior");
+        let mut mem_qa = make_test_subtask_mem(cmd_qa, kept.clone(), sps.clone());
+        let served_qa = mem_qa
+            .serve_ranked_subtask(subtasks::Phase::Initial, inspect_goal, ranked_qa, &state)
+            .await
+            .expect("QA inspect tree instantiated cleanly");
+        let dos_qa = crate::speculation::do_nodes(&served_qa["rtdl"]);
+        assert_eq!(
+            dos_qa.len(),
+            2,
+            "pure navigate + camera_snapshot without wildcard scene_find"
+        );
+        assert_eq!(dos_qa[0]["cap"], json!("nav2.navigation_navigate"));
+        assert_eq!(
+            dos_qa[0]["args"]["goal"]["pose"]["position"]["x"],
+            json!(-0.6)
+        );
+        assert_eq!(dos_qa[1]["cap"], json!("tiago_camera.camera_snapshot"));
+
+        // 1b. Native curated QA Inspect episode (`navigate + camera_snapshot`) reuses cleanly across furniture
+        let mut ep_qa = Episode {
+            command: cmd_qa.into(),
+            segments: vec![Segment {
+                reply: served_qa.to_string(),
+                contracts: vec![
+                    "robonix/service/navigation/navigate".into(),
+                    "robonix/primitive/camera/snapshot".into(),
+                ],
+                signature: vec!["ok".into(), "ok".into()],
+                places: kept[0].segments[0].places.clone(),
+                labels: HashMap::new(),
+                robot: Some((0.0, 0.0)),
+                ..Segment::default()
+            }],
+            when: 3.0,
+            subtasks: Vec::new(),
+        };
+        ep_qa.subtasks = subtasks::extract_from_trace(&ep_qa);
+        assert!(
+            ep_qa.subtasks.iter().any(|s| s.intent == "inspect"),
+            "extract_from_trace should label navigate+snapshot as inspect: {:?}",
+            ep_qa.subtasks
+        );
+        let kept_with_qa = vec![ep_qa];
+        let sps_qa = subtasks::index_programs(&kept_with_qa);
+        let cmd_qa2 = "You are at the instruction point:
+Tell me what is the largest object on the dishwasher";
+        let ent_qa2 = subtasks::extract_entities(cmd_qa2, &state, &kept_with_qa, &[]);
+        let cands_qa2 = subtasks::build_candidates(
+            subtasks::Phase::Initial,
+            &ent_qa2,
+            &sps_qa,
+            &state,
+            &HashSet::new(),
+        );
+        let inspect_goal2 = cands_qa2
+            .iter()
+            .find(|c| c.family == subtasks::IntentFamily::Inspect)
+            .expect("second QA inspect candidate");
+        let ranked_qa2 =
+            subtasks::rank_programs_for_goal(inspect_goal2, &sps_qa, &kept_with_qa, &recs, &state);
+        assert!(
+            !ranked_qa2.is_empty(),
+            "native inspect template matched dishwasher"
+        );
+        let mut mem_qa2 = make_test_subtask_mem(cmd_qa2, kept_with_qa, sps_qa);
+        let served_qa2 = mem_qa2
+            .serve_ranked_subtask(subtasks::Phase::Initial, inspect_goal2, ranked_qa2, &state)
+            .await
+            .expect("native inspect template instantiated cleanly");
+        let dos_qa2 = crate::speculation::do_nodes(&served_qa2["rtdl"]);
+        assert_eq!(
+            dos_qa2.len(),
+            2,
+            "native inspect stays navigate + camera_snapshot"
+        );
+        assert_eq!(
+            dos_qa2[0]["args"]["goal"]["pose"]["position"]["x"],
+            json!(3.5)
+        );
+        assert_eq!(dos_qa2[1]["cap"], json!("tiago_camera.camera_snapshot"));
+
+        // 1c. Room-only prior (`kitchen` center) reused for furniture QA (`dishwasher`) binds exact furniture pose!
+        let kept_room_only = vec![kept[1].clone()];
+        let sps_ro = subtasks::index_programs(&kept_room_only);
+        let ranked_ro = subtasks::rank_programs_for_goal(
+            inspect_goal2,
+            &sps_ro,
+            &kept_room_only,
+            &recs,
+            &state,
+        );
+        assert!(
+            !ranked_ro.is_empty(),
+            "room-only prior matched furniture QA"
+        );
+        let mut mem_ro = make_test_subtask_mem(cmd_qa2, kept_room_only, sps_ro);
+        let served_ro = mem_ro
+            .serve_ranked_subtask(subtasks::Phase::Initial, inspect_goal2, ranked_ro, &state)
+            .await
+            .expect("room-only prior instantiated for furniture QA");
+        let dos_ro = crate::speculation::do_nodes(&served_ro["rtdl"]);
+        assert_eq!(dos_ro.len(), 2);
+        assert_eq!(
+            dos_ro[0]["args"]["goal"]["pose"]["position"]["x"],
+            json!(3.5),
+            "must go to dishwasher, not kitchen center"
+        );
+        assert_eq!(dos_ro[1]["cap"], json!("tiago_camera.camera_snapshot"));
+
+        // 2. People Meet cold-start from room prior (kitchen -> laundry)
+        let cmd_meet = "You are at the instruction point:\nSalute Morgan in the laundry and tell the day of the month";
+        let ent_meet = subtasks::extract_entities(cmd_meet, &state, &kept, &[]);
+        assert!(ent_meet.asks_meet);
+        assert_eq!(ent_meet.people, vec!["morgan"]);
+        assert_eq!(ent_meet.places, vec!["laundry"]);
+        let cands_meet = subtasks::build_candidates(
+            subtasks::Phase::Initial,
+            &ent_meet,
+            &sps,
+            &state,
+            &HashSet::new(),
+        );
+        let meet_goal = cands_meet
+            .iter()
+            .find(|c| c.family == subtasks::IntentFamily::Meet)
+            .expect("People meet candidate");
+        let ranked_meet = subtasks::rank_programs_for_goal(meet_goal, &sps, &kept, &recs, &state);
+        assert!(!ranked_meet.is_empty(), "People meet matched room prior");
+        let mut mem_meet = make_test_subtask_mem(cmd_meet, kept.clone(), sps.clone());
+        let served_meet = mem_meet
+            .serve_ranked_subtask(subtasks::Phase::Initial, meet_goal, ranked_meet, &state)
+            .await
+            .expect("People meet tree instantiated cleanly");
+        let dos_meet = crate::speculation::do_nodes(&served_meet["rtdl"]);
+        assert_eq!(
+            dos_meet[0]["args"]["goal"]["pose"]["position"]["x"],
+            json!(-3.0)
+        );
+        assert_eq!(dos_meet[1]["args"]["label"], json!("person"));
+        assert_eq!(dos_meet[1]["args"]["region"], json!("laundry"));
+
+        // 3. Third-person delivery at AfterPick ("bring it to Simone in the living room")
+        let cmd_3p = "You are at the instruction point:\nLocate a toothpaste in the kitchen then get it and bring it to Simone in the living room";
+        let ent_3p = subtasks::extract_entities(cmd_3p, &state, &kept, &[]);
+        assert_eq!(ent_3p.people, vec!["simone"]);
+        let cands_3p = subtasks::build_candidates(
+            subtasks::Phase::AfterPick,
+            &ent_3p,
+            &sps,
+            &state,
+            &HashSet::new(),
+        );
+        assert!(
+            cands_3p
+                .iter()
+                .any(|c| c.family == subtasks::IntentFamily::Meet
+                    && c.place.as_deref() == Some("living room")),
+            "3rd-person deliver offers Meet(living room): {:?}",
+            cands_3p
+        );
     }
 }

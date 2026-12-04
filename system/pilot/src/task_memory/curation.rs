@@ -37,7 +37,7 @@ Decide which executed steps are clean, efficient, and self-contained enough to s
 
 Rules for `segments` (positive reusable steps):
 1. Output 0-based step indices (`keep_steps`) ONLY from steps whose outcome is `ok`. Never keep `empty`, `failed`, `canceled`, or `skipped` steps.
-2. ALWAYS drop redundant diagnostic steps (`snapshot`, `depth_snapshot`, `get_object_context`, `list_objects`, `list_regions`, `get_robot_context`) unless a kept acting step explicitly references their `bind` variable.
+2. ALWAYS drop redundant diagnostic steps (`snapshot`, `depth_snapshot`, `get_object_context`, `list_objects`, `list_regions`, `get_robot_context`) unless a kept acting step explicitly references their `bind` variable, EXCEPT on pure observation/QA/counting/comparison episodes (no `pick`/`place`/`ask_name`), where `snapshot` is the primary inspection step and MUST be kept.
 3. ALWAYS drop empty-search detours (`navigate` + `find` returning `empty`) and duplicate searches.
 4. Keep preconditions intact: NEVER keep a standalone `pick` unless that same tree (or an immediately preceding kept tree) includes approaching the object (`goal_near` + `navigate`, or `navigate` to the placement).
 5. Keep clean, minimal segments, INCLUDING final return-to-origin `navigate` steps (returning to the instruction point is required by the command). Omit any tree whose kept steps would be empty.
@@ -68,7 +68,8 @@ Respond ONLY with a valid JSON object:
 }
 
 Rules for `subtasks` (optional, 0-4 parameterized reusable subtasks covering the kept segments):
-- Abstract the kept `ok` steps into self-contained subtasks independent of phrasing (`intent` in `\"find\"|\"pick\"|\"retrieve\"|\"place\"|\"deliver\"|\"go\"|\"interact\"|\"follow\"|\"return_home\"`).
+- Abstract the kept `ok` steps into self-contained subtasks independent of phrasing (`intent` in `\"find\"|\"pick\"|\"retrieve\"|\"place\"|\"deliver\"|\"go\"|\"interact\"|\"inspect\"|\"follow\"|\"return_home\"`).
+- For observation/QA/counting/comparison tasks (no `pick`/`place`/`ask_name`), keep the navigation + `find`/`snapshot` inspection steps as an `\"inspect\"` subtask (`slots: [{\"role\": \"target\", \"value\": \"<furniture or room>\"}]`) so future QA tasks reuse the physical approach & perception setup without caching answers.
 - List typed `slots` (`role` in `\"object\"|\"source\"|\"target\"|\"person\"|\"place\"`, lowercase concrete values; NEVER `scene.object.*` IDs or coordinates).
 - Reference ONLY kept `ok` step indices in `steps`: `[{\"tree\": <orig_tree_idx>, \"steps\": [<orig_step_idx>, ...]}]`.";
 
@@ -322,11 +323,20 @@ fn compact_args(args: Option<&Value>) -> String {
 }
 
 /// Apply validated slow-model curation output with deterministic safety guards.
+fn is_observation_only_episode(episode: &Episode) -> bool {
+    !episode.segments.iter().any(|s| {
+        s.contracts
+            .iter()
+            .any(|c| matches!(super::short_contract(c), "pick" | "place" | "ask_name"))
+    })
+}
+
 pub(super) fn apply_curation(episode: &Episode, output: CuratorOutput) -> Curated {
     let mut kept_segments: Vec<Segment> = Vec::new();
     let mut step_map: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
     let mut seen_trees: HashSet<usize> = HashSet::new();
     let mut prev_approached = false;
+    let keep_snapshot = is_observation_only_episode(episode);
 
     if output.keep_episode {
         for cur_seg in output.segments {
@@ -341,9 +351,23 @@ pub(super) fn apply_curation(episode: &Episode, output: CuratorOutput) -> Curate
                     i < seg.contracts.len() && seg.signature.get(i).is_some_and(|st| st == "ok")
                 })
                 .collect();
+            if keep_snapshot
+                && valid
+                    .iter()
+                    .any(|&i| clauses::kind_of(seg, i) == "navigate")
+                && !valid
+                    .iter()
+                    .any(|&i| clauses::kind_of(seg, i) == "snapshot")
+                && let Some(snap_idx) = (0..seg.contracts.len()).find(|&i| {
+                    clauses::kind_of(seg, i) == "snapshot"
+                        && seg.signature.get(i).is_some_and(|st| st == "ok")
+                })
+            {
+                valid.push(snap_idx);
+            }
             valid.sort_unstable();
             valid.dedup();
-            let valid = strip_unused_diagnostics(seg, &valid);
+            let valid = strip_unused_diagnostics_opts(seg, &valid, keep_snapshot);
             if valid.is_empty() {
                 continue;
             }
@@ -409,6 +433,7 @@ pub(super) fn apply_curation(episode: &Episode, output: CuratorOutput) -> Curate
 pub(super) fn prune_deterministic(episode: &Episode) -> Curated {
     let mut kept_segments: Vec<Segment> = Vec::new();
     let mut prev_approached = false;
+    let keep_snapshot = is_observation_only_episode(episode);
 
     for seg in &episode.segments {
         if seg.signature.is_empty() || seg.signature.iter().any(|s| s != "ok") {
@@ -416,7 +441,7 @@ pub(super) fn prune_deterministic(episode: &Episode) -> Curated {
             continue;
         }
         let all: Vec<usize> = (0..seg.contracts.len()).collect();
-        let valid = strip_unused_diagnostics(seg, &all);
+        let valid = strip_unused_diagnostics_opts(seg, &all, keep_snapshot);
         if valid.is_empty() {
             continue;
         }
@@ -454,6 +479,16 @@ pub(super) fn prune_deterministic(episode: &Episode) -> Curated {
 /// Strip diagnostic steps (`snapshot`, `depth_snapshot`, `get_object_context`,
 /// etc.) unless another kept step references their `bind` variable.
 pub(super) fn strip_unused_diagnostics(seg: &Segment, steps: &[usize]) -> Vec<usize> {
+    strip_unused_diagnostics_opts(seg, steps, false)
+}
+
+/// Like [`strip_unused_diagnostics`], optionally preserving `camera_snapshot`
+/// for pure observation/QA episodes where visual inspection is the primary goal.
+pub(super) fn strip_unused_diagnostics_opts(
+    seg: &Segment,
+    steps: &[usize],
+    keep_snapshot: bool,
+) -> Vec<usize> {
     let Ok(reply) = serde_json::from_str::<Value>(&seg.reply) else {
         return steps.to_vec();
     };
@@ -478,6 +513,9 @@ pub(super) fn strip_unused_diagnostics(seg: &Segment, steps: &[usize]) -> Vec<us
         .copied()
         .filter(|&i| {
             let kind = clauses::kind_of(seg, i);
+            if keep_snapshot && kind == "snapshot" {
+                return true;
+            }
             if !DIAGNOSTIC_CAPS.contains(&kind.as_str()) {
                 return true;
             }
