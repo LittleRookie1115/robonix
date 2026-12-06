@@ -598,7 +598,8 @@ pub(super) fn extract_from_trace(episode: &Episode) -> Vec<Subtask> {
 /// a dynamic `{"var": ...}` reference from `scene_goal_near`).
 fn has_static_navigate(steps: &[usize], dos: &[&Value], seg: &Segment) -> bool {
     steps.iter().any(|&k| {
-        short_contract(&seg.contracts[k]) == "navigate" && position(&dos[k]["args"]["goal"]).is_some()
+        short_contract(&seg.contracts[k]) == "navigate"
+            && position(&dos[k]["args"]["goal"]).is_some()
     })
 }
 
@@ -1281,9 +1282,11 @@ fn asks_follow_or_guide(command: &str) -> bool {
 
 fn asks_carry_or_deliver(command: &str) -> bool {
     let cmd = clauses::command_line(command);
-    ["bring", "give", "hand", "deliver", "place", "put", "throw", "dispose"]
-        .iter()
-        .any(|w| contains_word(cmd, w))
+    [
+        "bring", "give", "hand", "deliver", "place", "put", "throw", "dispose",
+    ]
+    .iter()
+    .any(|w| contains_word(cmd, w))
 }
 
 /// Infer which room/place Tree 0 searched so `AfterFind` can identify the

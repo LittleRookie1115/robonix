@@ -30,6 +30,9 @@ use subtasks::{Subtask, SubtaskProgram};
 type Point = (f64, f64);
 /// Spans of a kept command and what a new one has in their place.
 type Spans = Vec<(String, String)>;
+/// T1 goal choices made ahead of time, by phase key: the candidate descriptions
+/// they were made for, and the chosen index or why none was.
+type SubtaskChoices = HashMap<String, (Vec<String>, Result<usize, String>)>;
 
 /// At most this many spans may differ between a kept command and a new one.
 const MAX_SPANS: usize = 3;
@@ -518,9 +521,9 @@ pub(crate) struct TaskMemory {
     /// Dispatched subtask trees `(run_index, shape, place)` for failure accounting.
     served_subtask_shapes: Vec<(usize, String, String)>,
     /// Background task pre-computing upcoming `SubtaskMode::Only` T1 goal choices.
-    subtask_prefetch: Option<tokio::task::JoinHandle<HashMap<String, (Vec<String>, Result<usize, String>)>>>,
+    subtask_prefetch: Option<tokio::task::JoinHandle<SubtaskChoices>>,
     /// Harvested `SubtaskMode::Only` T1 goal choices keyed by `phase.key()`.
-    prefetched_subtasks: HashMap<String, (Vec<String>, Result<usize, String>)>,
+    prefetched_subtasks: SubtaskChoices,
 }
 
 fn log(event: Value) {
@@ -672,8 +675,14 @@ impl TaskMemory {
         let is_diag = |c: &str| {
             matches!(
                 short_contract(c),
-                "snapshot" | "depth_snapshot" | "get_pose" | "get_object_context"
-                    | "get_robot_context" | "list_objects" | "list_regions" | "get_scene_graph"
+                "snapshot"
+                    | "depth_snapshot"
+                    | "get_pose"
+                    | "get_object_context"
+                    | "get_robot_context"
+                    | "list_objects"
+                    | "list_regions"
+                    | "get_scene_graph"
             )
         };
         let last_acting = self
@@ -707,7 +716,10 @@ impl TaskMemory {
                 self.chosen.entry(k).or_insert(v);
             }
         }
-        if self.subtask_prefetch.as_ref().is_some_and(|h| h.is_finished())
+        if self
+            .subtask_prefetch
+            .as_ref()
+            .is_some_and(|h| h.is_finished())
             && let Some(handle) = self.subtask_prefetch.take()
             && let Ok(Some(choices)) = futures_util::FutureExt::now_or_never(handle).transpose()
         {
@@ -770,8 +782,7 @@ impl TaskMemory {
             self.subtask_prefetch = Some(tokio::spawn(async move {
                 let mut out = HashMap::new();
                 for (phase, cands) in jobs {
-                    let descs: Vec<String> =
-                        cands.iter().map(|c| c.description.clone()).collect();
+                    let descs: Vec<String> = cands.iter().map(|c| c.description.clone()).collect();
                     let res =
                         subtasks::select_goal_with_t1(&cmd, &run_snap, phase, &cands, tau).await;
                     out.insert(phase.key().to_string(), (descs, res));
@@ -1719,10 +1730,11 @@ impl TaskMemory {
                     {
                         bind_inspect_nav_goal(&mut reply["rtdl"], place, state);
                     }
-                    let stripped_redundant_nav = matches!(
-                        phase,
-                        subtasks::Phase::AfterFind | subtasks::Phase::AfterPersonFind
-                    ) && strip_redundant_leading_nav(&mut reply["rtdl"], state);
+                    let stripped_redundant_nav =
+                        matches!(
+                            phase,
+                            subtasks::Phase::AfterFind | subtasks::Phase::AfterPersonFind
+                        ) && strip_redundant_leading_nav(&mut reply["rtdl"], state);
                     reply["content"] = json!(format!("Next: {}.", goal.description));
                     reply["rtdl_description"] = json!(goal.description);
                     reply["rtdl"]["description"] = json!(goal.description);
@@ -8891,7 +8903,8 @@ Tell me what is the largest object on the dishwasher";
             },
             "task_updates": [],
         });
-        let seg0_find = |op_id: &str| Segment {
+        let seg0_find = |op_id: &str| {
+            Segment {
             reply: json!({
                 "content": "Find",
                 "rtdl": {"op": "sequence", "children": [
@@ -8910,6 +8923,7 @@ Tell me what is the largest object on the dishwasher";
             places: ep_places.clone(),
             robot: Some((0.0, 0.0)),
             ..Default::default()
+        }
         };
 
         let ep_deliver = Episode {
@@ -8926,7 +8940,13 @@ Tell me what is the largest object on the dishwasher";
                         "robonix/service/navigation/navigate".into(),
                         "robonix/skill/manipulation/place".into(),
                     ],
-                    op_ids: vec!["d1".into(), "d2".into(), "d3".into(), "d4".into(), "d5".into()],
+                    op_ids: vec![
+                        "d1".into(),
+                        "d2".into(),
+                        "d3".into(),
+                        "d4".into(),
+                        "d5".into(),
+                    ],
                     signature: vec!["ok".into(); 5],
                     places: ep_places.clone(),
                     robot: Some((1.2, -6.0)),
@@ -8950,7 +8970,14 @@ Tell me what is the largest object on the dishwasher";
                         "robonix/skill/manipulation/place".into(),
                         "robonix/service/navigation/navigate".into(),
                     ],
-                    op_ids: vec!["p1".into(), "p2".into(), "p3".into(), "p4".into(), "p5".into(), "p6".into()],
+                    op_ids: vec![
+                        "p1".into(),
+                        "p2".into(),
+                        "p3".into(),
+                        "p4".into(),
+                        "p5".into(),
+                        "p6".into(),
+                    ],
                     signature: vec!["ok".into(); 6],
                     places: ep_places.clone(),
                     robot: Some((1.2, -6.0)),
@@ -8962,8 +8989,14 @@ Tell me what is the largest object on the dishwasher";
 
         let kept = vec![ep_deliver, ep_place];
         let sps = subtasks::index_programs(&kept);
-        assert!(sps.iter().any(|p| p.intent == "pick_deliver"), "must index pick_deliver");
-        assert!(sps.iter().any(|p| p.intent == "pick_place"), "must index pick_place");
+        assert!(
+            sps.iter().any(|p| p.intent == "pick_deliver"),
+            "must index pick_deliver"
+        );
+        assert!(
+            sps.iter().any(|p| p.intent == "pick_place"),
+            "must index pick_place"
+        );
 
         // 1. AfterFind on a user-delivery command selects fused PickDeliver + fast-paths in 0ms.
         let cmd_del = "Get a cup from the kitchen and give it to me";
@@ -9028,7 +9061,11 @@ Tell me what is the largest object on the dishwasher";
             .await
             .expect("fused pick_place must instantiate");
         let dos_pl = crate::speculation::do_nodes(&served_pl["rtdl"]);
-        assert_eq!(dos_pl.len(), 6, "goal_near + nav + pick + nav + place + return_home");
+        assert_eq!(
+            dos_pl.len(),
+            6,
+            "goal_near + nav + pick + nav + place + return_home"
+        );
         assert_eq!(dos_pl[2]["args"]["object"], json!("hand_towel"));
         assert_eq!(dos_pl[4]["args"]["target"], json!("coffee table"));
         assert!(served_pl["rtdl"].to_string().contains("cccc-2"));
@@ -9046,7 +9083,10 @@ Tell me what is the largest object on the dishwasher";
             &run_find,
             &outputs,
         );
-        assert!(cands_qa.is_empty(), "QA tasks must never offer pick in AfterFind");
+        assert!(
+            cands_qa.is_empty(),
+            "QA tasks must never offer pick in AfterFind"
+        );
 
         // 4. `can_fast_select_single` rejects follow/guide commands.
         let cmd_follow = "Meet Morgan in the laundry and follow her to the kitchen";
