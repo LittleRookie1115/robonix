@@ -1954,8 +1954,6 @@ pub async fn run_turn(
             .await
             .map_err(|e| anyhow::anyhow!("atlas capability discovery failed: {e}"))?;
 
-        let embodiment_block =
-            crate::soma_context::fetch_runtime_prompt_block(atlas, consumer_id).await;
         // The success reply decided on early takes, for the round, the state view
         // read last while its tree's last steps ran; any other round reads one now.
         let early_view = early_views.take();
@@ -1964,28 +1962,48 @@ pub async fn run_turn(
                 .as_ref()
                 .is_some_and(|(spec, settled)| settled.is_ok() && spec.early_taken())
         });
-        let (environment_block, map_regions, state) = match &early_view {
-            Some(early) => {
-                info!(
-                    "[pilot/segue] {}",
-                    serde_json::json!({"event": "decide_early", "state_view_age_ms": early.age_ms()})
-                );
-                early.view.clone()
+        // Run all read-only round context RPCs concurrently (AtlasClient and
+        // ExecutorConn are cheap Channel clones) so memory lookup / planning
+        // does not serialize 5 separate gRPC round-trips.
+        let mut atlas_rt = atlas.clone();
+        let mut atlas_sys = atlas.clone();
+        let mut atlas_caps = atlas.clone();
+        let mut exec_active = executor.clone();
+        let state_fut = async {
+            match &early_view {
+                Some(early) => {
+                    info!(
+                        "[pilot/segue] {}",
+                        serde_json::json!({"event": "decide_early", "state_view_age_ms": early.age_ms()})
+                    );
+                    early.view.clone()
+                }
+                None => state_context::collect(executor, atlas, &cap_list, state_view).await,
             }
-            None => state_context::collect(executor, atlas, &cap_list, state_view).await,
         };
+        let (
+            embodiment_block,
+            (environment_block, map_regions, state),
+            soma_body_res,
+            cap_docs_res,
+            (executor_active_block, _),
+        ) = tokio::join!(
+            crate::soma_context::fetch_runtime_prompt_block(&mut atlas_rt, consumer_id),
+            state_fut,
+            crate::soma_context::fetch_system_prompt_block(&mut atlas_sys, consumer_id),
+            discovery::cap_md_index(&mut atlas_caps),
+            fetch_executor_active_snapshot(&mut exec_active),
+        );
         last_caps = cap_list.clone();
         scene_providers = state_context::SceneProviders::among(&cap_list);
         speculation::located(&state["scene"]);
-        let soma_body = crate::soma_context::fetch_system_prompt_block(atlas, consumer_id)
-            .await
+        let soma_body = soma_body_res
             .ok()
             .flatten()
             .unwrap_or_else(|| {
                 "\n\n## Robot Body Context (from Soma)\nUnavailable; any earlier body description may be stale.\n".to_string()
             });
-        let capability_docs = discovery::cap_md_index(atlas)
-            .await
+        let capability_docs = cap_docs_res
             .map(|docs| render_capability_docs(&docs))
             .unwrap_or_else(|_| {
                 "\n\n## Capability docs\nUnavailable; use the current capability catalog only.\n"
@@ -1997,7 +2015,6 @@ pub async fn run_turn(
         // with its compact form avoids the old full-on-round-zero rewrite that
         // made the second provider request cold.
         let forest_block = build_forest_block(&forest.trees, &forest.kill_pending, tasks);
-        let (executor_active_block, _) = fetch_executor_active_snapshot(executor).await;
         // Only instructions that never change sit before history.
         let sections = [
             ("standing_system", standing_prompt.as_str()),

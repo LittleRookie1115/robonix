@@ -229,6 +229,10 @@ pub(super) enum IntentFamily {
     Acquire,
     /// Matches `"pick"`.
     Pick,
+    /// Matches fused `"pick_deliver"` (`approach + pick + return_home + deliver`).
+    PickDeliver,
+    /// Matches fused `"pick_place"` (`approach + pick + navigate + place [+ return_home]`).
+    PickPlace,
     /// Matches `"place"`.
     Place,
     /// Matches `"deliver"`.
@@ -248,6 +252,8 @@ impl IntentFamily {
         match self {
             Self::Acquire => matches!(intent, "find" | "retrieve"),
             Self::Pick => intent == "pick",
+            Self::PickDeliver => intent == "pick_deliver",
+            Self::PickPlace => intent == "pick_place",
             Self::Place => intent == "place",
             Self::Deliver => intent == "deliver",
             Self::Inspect => matches!(intent, "inspect" | "find"),
@@ -261,6 +267,8 @@ impl IntentFamily {
         match self {
             Self::Acquire => "acquire",
             Self::Pick => "pick",
+            Self::PickDeliver => "pick_deliver",
+            Self::PickPlace => "pick_place",
             Self::Place => "place",
             Self::Deliver => "deliver",
             Self::Inspect => "inspect",
@@ -290,6 +298,8 @@ pub(super) fn normalize_intent(raw: &str) -> Option<String> {
     let canon = match s.as_str() {
         "find" | "search" | "locate" | "look" => "find",
         "pick" | "grasp" | "take" => "pick",
+        "pick deliver" | "pick_deliver" => "pick_deliver",
+        "pick place" | "pick_place" => "pick_place",
         "retrieve" | "fetch" | "find and pick" | "acquire" => "retrieve",
         "place" | "put" | "dispose" | "throw" | "place at" | "place on" => "place",
         "deliver" | "give" | "handover" | "deliver to user" | "deliver user" => "deliver",
@@ -488,9 +498,11 @@ pub(super) fn extract_from_trace(episode: &Episode) -> Vec<Subtask> {
             }
         }
 
-        // Emit each self-contained group, plus a merged `place + return_home`
-        // variant when a `place` group is immediately followed by `return_home`
-        // in the same segment (common clean delivery+return tree).
+        // Emit each self-contained group, plus fused mid-task variants:
+        // - `place + return_home` (clean disposal + return in one tree),
+        // - `pick + deliver` -> `"pick_deliver"` (when `pick` has no static source-room navigate),
+        // - `pick + place [+ return_home]` -> `"pick_place"` (same guard so cross-room reuse
+        //   never replays a stale source-room coordinate).
         for (g_idx, (intent, steps, slots)) in groups.iter().enumerate() {
             if serves_alone(seg, steps) {
                 out.push(Subtask {
@@ -515,9 +527,79 @@ pub(super) fn extract_from_trace(episode: &Episode) -> Vec<Subtask> {
                     });
                 }
             }
+            if intent == "pick" && !has_static_navigate(steps, &dos, seg) {
+                if let Some((next_intent, next_steps, _)) = groups.get(g_idx + 1)
+                    && next_intent == "deliver"
+                {
+                    let mut combined = steps.clone();
+                    combined.extend(next_steps.iter().copied());
+                    let merged_slots: Vec<Slot> = slots
+                        .iter()
+                        .filter(|s| s.role == "object")
+                        .cloned()
+                        .collect();
+                    if serves_alone(seg, &combined) {
+                        out.push(Subtask {
+                            intent: "pick_deliver".into(),
+                            summary: summarize_subtask("pick_deliver", &merged_slots),
+                            slots: merged_slots,
+                            parts: vec![(seg_idx, combined)],
+                        });
+                    }
+                }
+                if let Some((next_intent, next_steps, next_slots)) = groups.get(g_idx + 1)
+                    && next_intent == "place"
+                {
+                    let mut merged_slots: Vec<Slot> = slots
+                        .iter()
+                        .filter(|s| s.role == "object")
+                        .cloned()
+                        .collect();
+                    for s in next_slots {
+                        if s.role == "target"
+                            && !merged_slots
+                                .iter()
+                                .any(|m| m.role == s.role && m.value == s.value)
+                        {
+                            merged_slots.push(s.clone());
+                        }
+                    }
+                    let mut combined = steps.clone();
+                    combined.extend(next_steps.iter().copied());
+                    if serves_alone(seg, &combined) {
+                        out.push(Subtask {
+                            intent: "pick_place".into(),
+                            summary: summarize_subtask("pick_place", &merged_slots),
+                            slots: merged_slots.clone(),
+                            parts: vec![(seg_idx, combined.clone())],
+                        });
+                    }
+                    if let Some((ret_intent, ret_steps, _)) = groups.get(g_idx + 2)
+                        && ret_intent == "return_home"
+                    {
+                        combined.extend(ret_steps.iter().copied());
+                        if serves_alone(seg, &combined) {
+                            out.push(Subtask {
+                                intent: "pick_place".into(),
+                                summary: summarize_subtask("pick_place", &merged_slots),
+                                slots: merged_slots,
+                                parts: vec![(seg_idx, combined)],
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
     out
+}
+
+/// Whether `steps` contains a `navigate` with a literal static pose goal (rather than
+/// a dynamic `{"var": ...}` reference from `scene_goal_near`).
+fn has_static_navigate(steps: &[usize], dos: &[&Value], seg: &Segment) -> bool {
+    steps.iter().any(|&k| {
+        short_contract(&seg.contracts[k]) == "navigate" && position(&dos[k]["args"]["goal"]).is_some()
+    })
 }
 
 fn nav_is_home(node: &Value, start: Option<Point>) -> bool {
@@ -691,6 +773,15 @@ fn summarize_subtask(intent: &str, slots: &[Slot]) -> String {
         "pick" => match slot("object") {
             Some(o) => format!("pick {o}"),
             None => "pick object".into(),
+        },
+        "pick_deliver" => match slot("object") {
+            Some(o) => format!("pick {o} and deliver to user"),
+            None => "pick object and deliver to user".into(),
+        },
+        "pick_place" => match (slot("object"), slot("target")) {
+            (Some(o), Some(t)) => format!("pick {o} and place at {t}"),
+            (None, Some(t)) => format!("pick object and place at {t}"),
+            _ => "pick and place object".into(),
         },
         "place" => match slot("target") {
             Some(t) => format!("place at {t}"),
@@ -1058,6 +1149,7 @@ pub(super) fn infer_phase(run: &[Segment], state: &Value, began_at: Option<Point
     let mut has_found = false;
     let mut has_person_find = false;
     let mut has_asked_name = false;
+    let mut has_spoke = false;
     let mut has_snapshot = false;
     let mut has_picked = false;
     let mut has_placed = false;
@@ -1083,6 +1175,7 @@ pub(super) fn infer_phase(run: &[Segment], state: &Value, began_at: Option<Point
                     }
                 }
                 "ask_name" => has_asked_name = true,
+                "speak" => has_spoke = true,
                 "snapshot" => has_snapshot = true,
                 "pick" => has_picked = true,
                 "place" => {
@@ -1116,12 +1209,16 @@ pub(super) fn infer_phase(run: &[Segment], state: &Value, began_at: Option<Point
         }
     } else if has_picked {
         Phase::AfterPick
-    } else if has_asked_name {
+    } else if has_spoke {
         if at_home {
             Phase::Done
         } else {
             Phase::AfterMeet
         }
+    } else if has_asked_name {
+        // `ask_name` alone may have queried a bystander while searching for the
+        // named person; wait until `speak` completes before triggering `AfterMeet`.
+        Phase::Done
     } else if has_found || has_snapshot {
         Phase::AfterFind
     } else if has_person_find {
@@ -1131,15 +1228,123 @@ pub(super) fn infer_phase(run: &[Segment], state: &Value, began_at: Option<Point
     }
 }
 
-/// Build mutually exclusive, grounded next-subtask candidates for T1 selection,
-/// filtered strictly to intents that exist in `programs` and have not already
-/// been served in this turn.
+/// Extract the concrete object label found by the latest successful non-person
+/// `scene_find` step in `run` (preferring live `outputs` JSON over `args.label`).
+pub(super) fn found_object_label(
+    run: &[Segment],
+    outputs: &HashMap<String, String>,
+) -> Option<String> {
+    for seg in run.iter().rev() {
+        let reply: Value = serde_json::from_str(&seg.reply).unwrap_or_default();
+        let dos = crate::speculation::do_nodes(&reply["rtdl"]);
+        for i in (0..seg.contracts.len()).rev() {
+            if short_contract(&seg.contracts[i]) != "find"
+                || seg.signature.get(i).map(String::as_str) != Some("ok")
+            {
+                continue;
+            }
+            let arg_lbl = dos
+                .get(i)
+                .and_then(|n| n["args"]["label"].as_str())
+                .map(norm_label)
+                .unwrap_or_default();
+            if arg_lbl == "person" {
+                continue;
+            }
+            if let Some(op_id) = seg.op_ids.get(i)
+                && let Some(raw) = outputs.get(op_id)
+                && let Ok(val) = serde_json::from_str::<Value>(raw)
+                && let Some(lbl) = val["objects"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|o| o["label"].as_str())
+            {
+                let nl = norm_label(lbl);
+                if !nl.is_empty() && nl != "person" {
+                    return Some(nl);
+                }
+            }
+            if !arg_lbl.is_empty() && !is_category_word(&arg_lbl) {
+                return Some(arg_lbl);
+            }
+        }
+    }
+    None
+}
+
+fn asks_follow_or_guide(command: &str) -> bool {
+    let cmd = clauses::command_line(command);
+    ["follow", "guide", "escort", "lead", "accompany"]
+        .iter()
+        .any(|w| contains_word(cmd, w))
+}
+
+fn asks_carry_or_deliver(command: &str) -> bool {
+    let cmd = clauses::command_line(command);
+    ["bring", "give", "hand", "deliver", "place", "put", "throw", "dispose"]
+        .iter()
+        .any(|w| contains_word(cmd, w))
+}
+
+/// Infer which room/place Tree 0 searched so `AfterFind` can identify the
+/// remaining destination place unambiguously for fused `pick_place`.
+fn searched_place_in_run(run: &[Segment], state: &Value) -> Option<String> {
+    let seg = run.first()?;
+    let reply: Value = serde_json::from_str(&seg.reply).ok()?;
+    let dos = crate::speculation::do_nodes(&reply["rtdl"]);
+    for (i, c) in seg.contracts.iter().enumerate() {
+        if short_contract(c) == "find"
+            && let Some(reg) = dos.get(i).and_then(|n| n["args"]["region"].as_str())
+            && !reg.trim().is_empty()
+        {
+            return Some(norm_label(reg));
+        }
+    }
+    let places = places_listed(&state["places"]);
+    for (i, c) in seg.contracts.iter().enumerate() {
+        if short_contract(c) == "navigate"
+            && let Some(pl) = dos.get(i).and_then(|n| nearest_place(n, &places))
+        {
+            return Some(pl);
+        }
+    }
+    None
+}
+
+/// Build mutually exclusive, grounded next-subtask candidates for T1 selection
+/// (legacy signature without live run/outputs context, used by unit tests).
+#[cfg(test)]
 pub(super) fn build_candidates(
     phase: Phase,
     entities: &GroundedEntities,
     programs: &[SubtaskProgram],
     state: &Value,
     served_phases: &HashSet<String>,
+) -> Vec<GoalCandidate> {
+    build_candidates_for_run(
+        "",
+        phase,
+        entities,
+        programs,
+        state,
+        served_phases,
+        &[],
+        &HashMap::new(),
+    )
+}
+
+/// Build mutually exclusive, grounded next-subtask candidates using live `run`
+/// and `outputs` context (enables concrete category resolution & fused `AfterFind`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_candidates_for_run(
+    command: &str,
+    phase: Phase,
+    entities: &GroundedEntities,
+    programs: &[SubtaskProgram],
+    state: &Value,
+    served_phases: &HashSet<String>,
+    run: &[Segment],
+    outputs: &HashMap<String, String>,
 ) -> Vec<GoalCandidate> {
     if phase == Phase::Done || served_phases.contains(phase.key()) {
         return Vec::new();
@@ -1255,7 +1460,10 @@ pub(super) fn build_candidates(
             }
         }
         Phase::AfterMeet => {
-            if has_intent(IntentFamily::ReturnHome) {
+            if has_intent(IntentFamily::ReturnHome)
+                && !asks_follow_or_guide(command)
+                && !asks_carry_or_deliver(command)
+            {
                 out.push(GoalCandidate {
                     family: IntentFamily::ReturnHome,
                     description: "Return to the instruction point".into(),
@@ -1265,15 +1473,74 @@ pub(super) fn build_candidates(
             }
         }
         Phase::AfterFind => {
-            if has_intent(IntentFamily::Pick)
-                && let Some(obj) = entities.objects.first()
-            {
-                out.push(GoalCandidate {
-                    family: IntentFamily::Pick,
-                    description: format!("Approach and pick up the located '{obj}'"),
-                    object: Some(obj.clone()),
-                    place: entities.places.first().cloned(),
-                });
+            // Pure visual QA/counting tasks never pick up objects after inspecting.
+            if !entities.asks_qa {
+                let found_concrete = found_object_label(run, outputs);
+                let resolved_obj: Option<String> = match entities.objects.first() {
+                    Some(obj) if is_category_word(obj) => {
+                        found_concrete.or_else(|| Some(obj.clone()))
+                    }
+                    Some(obj) => Some(obj.clone()),
+                    None => found_concrete,
+                };
+                if let Some(obj) = resolved_obj {
+                    let wants_user_deliver = entities.mentions_user
+                        && entities.people.is_empty()
+                        && entities.trash_place.is_none()
+                        && entities.places.len() <= 1;
+                    let dest_place: Option<String> = if !entities.people.is_empty() {
+                        None
+                    } else if let Some(tp) = entities.trash_place.as_ref() {
+                        Some(tp.clone())
+                    } else if entities.places.len() == 2 {
+                        let searched = searched_place_in_run(run, state);
+                        let p0 = &entities.places[0];
+                        let p1 = &entities.places[1];
+                        let matches_searched = |pl: &str| {
+                            searched.as_deref().is_some_and(|s| {
+                                s == pl
+                                    || room_of_place(pl, state).as_deref() == Some(s)
+                                    || room_of_place(s, state).as_deref() == Some(pl)
+                            })
+                        };
+                        if matches_searched(p1) && !matches_searched(p0) {
+                            Some(p0.clone())
+                        } else {
+                            Some(p1.clone())
+                        }
+                    } else {
+                        None
+                    };
+
+                    if wants_user_deliver && has_intent(IntentFamily::PickDeliver) {
+                        out.push(GoalCandidate {
+                            family: IntentFamily::PickDeliver,
+                            description: format!(
+                                "Approach, pick up the located '{obj}', and bring it to the user at the instruction point"
+                            ),
+                            object: Some(obj),
+                            place: None,
+                        });
+                    } else if let Some(dest) = dest_place
+                        && has_intent(IntentFamily::PickPlace)
+                    {
+                        out.push(GoalCandidate {
+                            family: IntentFamily::PickPlace,
+                            description: format!(
+                                "Approach, pick up the located '{obj}', place it at '{dest}', and return to the instruction point"
+                            ),
+                            object: Some(obj),
+                            place: Some(dest),
+                        });
+                    } else if has_intent(IntentFamily::Pick) {
+                        out.push(GoalCandidate {
+                            family: IntentFamily::Pick,
+                            description: format!("Approach and pick up the located '{obj}'"),
+                            object: Some(obj),
+                            place: entities.places.first().cloned(),
+                        });
+                    }
+                }
             }
         }
         Phase::AfterPick => {
@@ -1335,6 +1602,60 @@ pub(super) fn build_candidates(
 
     out.truncate(6);
     out
+}
+
+/// Whether a single grounded candidate is structurally unambiguous and can be
+/// dispatched directly in `0ms` without paying a remote T1 HTTP round-trip.
+/// Ambiguous multi-candidate turns and unsupported `follow`/`guide` commands
+/// always still go through calibrated T1 (`select_goal_with_t1`).
+pub(super) fn can_fast_select_single(
+    command: &str,
+    phase: Phase,
+    entities: &GroundedEntities,
+    cand: &GoalCandidate,
+) -> bool {
+    if asks_follow_or_guide(command) {
+        return false;
+    }
+    match phase {
+        Phase::Initial => match cand.family {
+            IntentFamily::Inspect => entities.asks_qa && entities.places.len() == 1,
+            IntentFamily::Meet => {
+                entities.asks_meet && entities.people.len() == 1 && entities.places.len() == 1
+            }
+            IntentFamily::Acquire => {
+                !entities.asks_qa
+                    && entities.objects.len() == 1
+                    && cand.place.is_some()
+                    && (entities.places.len() == 1
+                        || (entities.places.len() == 2 && entities.trash_place.is_some()))
+            }
+            _ => false,
+        },
+        Phase::AfterPersonFind => {
+            cand.family == IntentFamily::Meet
+                && cand.description.contains("verify whether")
+                && entities.people.len() == 1
+        }
+        Phase::AfterFind => {
+            !entities.asks_qa
+                && cand.object.is_some()
+                && matches!(
+                    cand.family,
+                    IntentFamily::Pick | IntentFamily::PickDeliver | IntentFamily::PickPlace
+                )
+        }
+        Phase::AfterPick => match cand.family {
+            IntentFamily::Deliver => entities.mentions_user && entities.people.is_empty(),
+            IntentFamily::Place => cand.place.is_some(),
+            _ => false,
+        },
+        Phase::AfterPlace => cand.family == IntentFamily::ReturnHome,
+        Phase::AfterMeet => {
+            cand.family == IntentFamily::ReturnHome && !asks_carry_or_deliver(command)
+        }
+        Phase::Done => false,
+    }
 }
 
 /// Ask T1 (`speculation::decide`) to pick the single candidate matching the
@@ -1447,6 +1768,18 @@ pub(super) fn rank_programs_for_goal(
                     u8::from(!matches!(prog.intent.as_str(), "interact" | "meet"))
                 }
             }
+            IntentFamily::PickDeliver => {
+                if !has_cap("pick") || !has_cap("place") {
+                    continue;
+                }
+                0
+            }
+            IntentFamily::PickPlace => {
+                if !has_cap("pick") || !has_cap("place") || !has_cap("navigate") {
+                    continue;
+                }
+                0
+            }
             IntentFamily::Acquire => {
                 // Do not let object acquisition reuse a person-search template.
                 let is_person_find = prog.parts.iter().any(|(seg_idx, steps)| {
@@ -1512,10 +1845,12 @@ pub(super) fn rank_programs_for_goal(
                 .find(|s| matches!(s.role.as_str(), "source" | "target" | "place"))
                 .map(|s| norm_label(&s.value));
             let Some(old_norm) = old_place else {
-                // `pick` and `AfterPersonFind` verify-name do not require a place slot.
+                // `pick`, `pick_deliver`, and `AfterPersonFind` verify-name do not require a place slot.
                 let verify_person = goal.family == IntentFamily::Meet
                     && goal.description.contains("verify whether");
-                if goal.family != IntentFamily::Pick && !verify_person {
+                if !matches!(goal.family, IntentFamily::Pick | IntentFamily::PickDeliver)
+                    && !verify_person
+                {
                     continue;
                 }
                 let ok_spans = build_object_spans(goal, prog, episode, &mut spans);
@@ -1581,6 +1916,17 @@ pub(super) fn rank_programs_for_goal(
         }
 
         let prefer_steps_penalty = match (goal.family, prog.intent.as_str()) {
+            // Prefer dynamic `scene_goal_near` approach over static anchor navigate on `Pick`.
+            (IntentFamily::Pick, "pick") => u8::from(!has_cap("goal_near")),
+            // Prefer dynamic `scene_goal_near` on fused `PickDeliver`.
+            (IntentFamily::PickDeliver, "pick_deliver") => u8::from(!has_cap("goal_near")),
+            // Prefer `goal_near` + trailing `return_home` (6+ steps) on fused `PickPlace`.
+            (IntentFamily::PickPlace, "pick_place") => {
+                let total_steps: usize = prog.parts.iter().map(|(_, st)| st.len()).sum();
+                let no_goal_near = u8::from(!has_cap("goal_near"));
+                let no_return = u8::from(prog_caps.last() != Some(&"navigate") || total_steps < 5);
+                no_goal_near * 2 + no_return
+            }
             // Prefer single-step `place + return_home` (3+ steps) on `Place` so Tree 1
             // completes disposal and return in one shot when possible.
             (IntentFamily::Place, "place") => {

@@ -70,38 +70,41 @@ pub async fn collect(
             }
         }
     };
-    let providers = match atlas
-        .query_capabilities("", "", atlas_pb::Transport::Unspecified)
-        .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .filter(|provider| {
-                provider.capabilities.iter().any(|capability| {
-                    let id = capability.contract_id.as_str();
-                    id.contains("/navigation/")
-                        || id.contains("/scene/")
-                        || id.contains("/arm/")
-                        || id.contains("/chassis/")
-                        || id.contains("/skill/")
+    let providers_fut = async {
+        match atlas
+            .query_capabilities("", "", atlas_pb::Transport::Unspecified)
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|provider| {
+                    provider.capabilities.iter().any(|capability| {
+                        let id = capability.contract_id.as_str();
+                        id.contains("/navigation/")
+                            || id.contains("/scene/")
+                            || id.contains("/arm/")
+                            || id.contains("/chassis/")
+                            || id.contains("/skill/")
+                    })
                 })
-            })
-            .map(|provider| {
-                json!({
-                    "provider_id": provider.id,
-                    "state": lifecycle_name(provider.state),
-                    "detail": provider.state_detail,
+                .map(|provider| {
+                    json!({
+                        "provider_id": provider.id,
+                        "state": lifecycle_name(provider.state),
+                        "detail": provider.state_detail,
+                    })
                 })
-            })
-            .collect::<Vec<_>>(),
-        Err(error) => vec![json!({"available": false, "error": error.to_string()})],
+                .collect::<Vec<_>>(),
+            Err(error) => vec![json!({"available": false, "error": error.to_string()})],
+        }
     };
     if !view {
-        let scene = query(SCENE_CONTEXT, json!({})).await;
+        let (providers, scene) = tokio::join!(providers_fut, query(SCENE_CONTEXT, json!({})));
         let state = json!({"scene": scene, "provider_availability": providers});
         return (environment(&state, ""), String::new(), state);
     }
-    let (scene, regions) = tokio::join!(
+    let (providers, scene, regions) = tokio::join!(
+        providers_fut,
         query(SCENE_CONTEXT, json!({})),
         query(SCENE_REGIONS, json!({}))
     );

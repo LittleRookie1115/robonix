@@ -517,6 +517,10 @@ pub(crate) struct TaskMemory {
     serving_subtask_shape: Option<(String, String)>,
     /// Dispatched subtask trees `(run_index, shape, place)` for failure accounting.
     served_subtask_shapes: Vec<(usize, String, String)>,
+    /// Background task pre-computing upcoming `SubtaskMode::Only` T1 goal choices.
+    subtask_prefetch: Option<tokio::task::JoinHandle<HashMap<String, (Vec<String>, Result<usize, String>)>>>,
+    /// Harvested `SubtaskMode::Only` T1 goal choices keyed by `phase.key()`.
+    prefetched_subtasks: HashMap<String, (Vec<String>, Result<usize, String>)>,
 }
 
 fn log(event: Value) {
@@ -653,17 +657,35 @@ impl TaskMemory {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         })
     }
 
     /// Every step's output this turn, by op_id, for filling in references.
     fn skip_after_fail_triggered(&self) -> bool {
-        self.skip_after_fail
-            && self.run.last().is_some_and(|seg| {
-                seg.signature
-                    .iter()
-                    .any(|s| s == "failed" || s == "canceled")
-            })
+        if !self.skip_after_fail {
+            return false;
+        }
+        // Look back past any trailing read-only diagnostic tree (e.g. snapshot / get_pose)
+        // so D3 does not hijack a multi-step failure diagnosis & recovery flow.
+        let is_diag = |c: &str| {
+            matches!(
+                short_contract(c),
+                "snapshot" | "depth_snapshot" | "get_pose" | "get_object_context"
+                    | "get_robot_context" | "list_objects" | "list_regions" | "get_scene_graph"
+            )
+        };
+        let last_acting = self
+            .run
+            .iter()
+            .rev()
+            .find(|seg| seg.contracts.is_empty() || !seg.contracts.iter().all(|c| is_diag(c)));
+        last_acting.is_some_and(|seg| {
+            seg.signature
+                .iter()
+                .any(|s| s == "failed" || s == "canceled")
+        })
     }
 
     pub(crate) fn outputs(&self) -> &HashMap<String, String> {
@@ -685,15 +707,79 @@ impl TaskMemory {
                 self.chosen.entry(k).or_insert(v);
             }
         }
+        if self.subtask_prefetch.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = self.subtask_prefetch.take()
+            && let Ok(Some(choices)) = futures_util::FutureExt::now_or_never(handle).transpose()
+        {
+            for (k, v) in choices {
+                self.prefetched_subtasks.insert(k, v);
+            }
+        }
     }
 
-    /// Pre-compute T1 shape selections (`choose`) for all upcoming undone clauses
-    /// in the background while the currently dispatched tree executes.
+    /// Pre-compute T1 shape selections (`choose`) 鈥?or multi-candidate `SubtaskMode::Only`
+    /// goal selections 鈥?in the background while the currently dispatched tree executes.
     pub(crate) fn start_prefetch(&mut self, state: &Value) {
         if !self.overlap || self.mode != Mode::Clauses || self.stopped.is_some() {
             return;
         }
         self.try_harvest_prefetch();
+        if self.subtask_mode == SubtaskMode::Only {
+            if self.subtask_prefetch.is_some() || self.subtask_programs.is_empty() {
+                return;
+            }
+            let entities =
+                subtasks::extract_entities(&self.command, state, &self.kept, &self.lessons);
+            let mut jobs: Vec<(subtasks::Phase, Vec<subtasks::GoalCandidate>)> = Vec::new();
+            for upcoming in [subtasks::Phase::AfterPick, subtasks::Phase::AfterFind] {
+                if entities.asks_qa || entities.objects.is_empty() {
+                    continue;
+                }
+                if self.served_subtask_phases.contains(upcoming.key())
+                    || self.prefetched_subtasks.contains_key(upcoming.key())
+                {
+                    continue;
+                }
+                let cands = subtasks::build_candidates_for_run(
+                    &self.command,
+                    upcoming,
+                    &entities,
+                    &self.subtask_programs,
+                    state,
+                    &self.served_subtask_phases,
+                    &self.run,
+                    &self.outputs,
+                );
+                // Single-candidate phases use `can_fast_select_single` in 0ms; only
+                // prefetch genuinely multi-candidate T1 choices.
+                if cands.len() >= 2 {
+                    jobs.push((upcoming, cands));
+                }
+            }
+            if jobs.is_empty() {
+                return;
+            }
+            let cmd = self.command.clone();
+            let run_snap = self.run.clone();
+            let tau = self.tau;
+            log(json!({
+                "what": "subtask_prefetch_start",
+                "tree": self.run.len(),
+                "phases": jobs.iter().map(|(p, _)| p.key()).collect::<Vec<_>>(),
+            }));
+            self.subtask_prefetch = Some(tokio::spawn(async move {
+                let mut out = HashMap::new();
+                for (phase, cands) in jobs {
+                    let descs: Vec<String> =
+                        cands.iter().map(|c| c.description.clone()).collect();
+                    let res =
+                        subtasks::select_goal_with_t1(&cmd, &run_snap, phase, &cands, tau).await;
+                    out.insert(phase.key().to_string(), (descs, res));
+                }
+                out
+            }));
+            return;
+        }
         if self.prefetch.is_some() {
             return;
         }
@@ -787,6 +873,25 @@ impl TaskMemory {
     }
 
     async fn drain_prefetch(&mut self) {
+        if let Some(handle) = self.subtask_prefetch.take() {
+            let started = std::time::Instant::now();
+            let was_finished = handle.is_finished();
+            if let Ok(Ok(choices)) =
+                tokio::time::timeout(std::time::Duration::from_millis(1200), handle).await
+            {
+                let count = choices.len();
+                for (k, v) in choices {
+                    self.prefetched_subtasks.insert(k, v);
+                }
+                log(json!({
+                    "what": "subtask_prefetch_used",
+                    "tree": self.run.len(),
+                    "count": count,
+                    "was_finished": was_finished,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                }));
+            }
+        }
         let Some(handle) = self.prefetch.take() else {
             return;
         };
@@ -1015,6 +1120,17 @@ impl TaskMemory {
                 "what": "refuse",
                 "tree": self.run.len(),
                 "why": "previous tree failed or canceled; leaving recovery to D3/planner",
+            }));
+            return None;
+        }
+        if !self.run.is_empty()
+            && state["scene"]["state"].is_object()
+            && state["scene"]["state"]["pose_known"] == false
+        {
+            log(json!({
+                "what": "refuse",
+                "tree": self.run.len(),
+                "why": "robot localization unavailable (pose_known=false); leaving recovery to planner",
             }));
             return None;
         }
@@ -1360,19 +1476,38 @@ impl TaskMemory {
         }
         let phase = subtasks::infer_phase(&self.run, state, self.began_at);
         let entities = subtasks::extract_entities(&self.command, state, &self.kept, &self.lessons);
-        let candidates = subtasks::build_candidates(
+        let candidates = subtasks::build_candidates_for_run(
+            &self.command,
             phase,
             &entities,
             &self.subtask_programs,
             state,
             &self.served_subtask_phases,
+            &self.run,
+            &self.outputs,
         );
         if candidates.is_empty() {
             return None;
         }
-        let selected =
+        self.try_harvest_prefetch();
+        let descs: Vec<String> = candidates.iter().map(|c| c.description.clone()).collect();
+        let mut fast_path = false;
+        let mut prefetched = false;
+        let selected = if let Some((cached_descs, cached_res)) =
+            self.prefetched_subtasks.remove(phase.key())
+            && cached_descs == descs
+        {
+            prefetched = true;
+            cached_res
+        } else if candidates.len() == 1
+            && subtasks::can_fast_select_single(&self.command, phase, &entities, &candidates[0])
+        {
+            fast_path = true;
+            Ok(0)
+        } else {
             subtasks::select_goal_with_t1(&self.command, &self.run, phase, &candidates, self.tau)
-                .await;
+                .await
+        };
         let chosen_idx = match selected {
             Ok(idx) => {
                 log(json!({
@@ -1384,6 +1519,8 @@ impl TaskMemory {
                     "object": candidates[idx].object,
                     "place": candidates[idx].place,
                     "candidates": candidates.len(),
+                    "fast_path": fast_path,
+                    "prefetched": prefetched,
                 }));
                 idx
             }
@@ -1406,7 +1543,34 @@ impl TaskMemory {
             &self.records,
             state,
         );
-        self.serve_ranked_subtask(phase, &goal, ranked, state).await
+        if let Some(reply) = self.serve_ranked_subtask(phase, &goal, ranked, state).await {
+            return Some(reply);
+        }
+        // If a fused `PickDeliver`/`PickPlace` template failed instantiation (e.g.
+        // destination pose missing from state view), fall back cleanly to standalone `Pick`.
+        if matches!(
+            goal.family,
+            subtasks::IntentFamily::PickDeliver | subtasks::IntentFamily::PickPlace
+        ) && let Some(obj) = goal.object.clone()
+        {
+            let fallback_goal = subtasks::GoalCandidate {
+                family: subtasks::IntentFamily::Pick,
+                description: format!("Approach and pick up the located '{obj}'"),
+                object: Some(obj),
+                place: entities.places.first().cloned(),
+            };
+            let fallback_ranked = subtasks::rank_programs_for_goal(
+                &fallback_goal,
+                &self.subtask_programs,
+                &self.kept,
+                &self.records,
+                state,
+            );
+            return self
+                .serve_ranked_subtask(phase, &fallback_goal, fallback_ranked, state)
+                .await;
+        }
+        None
     }
 
     /// Map `op_id` references in a subtask slice (`{"var": "<old_op>", ...}`)
@@ -1555,6 +1719,10 @@ impl TaskMemory {
                     {
                         bind_inspect_nav_goal(&mut reply["rtdl"], place, state);
                     }
+                    let stripped_redundant_nav = matches!(
+                        phase,
+                        subtasks::Phase::AfterFind | subtasks::Phase::AfterPersonFind
+                    ) && strip_redundant_leading_nav(&mut reply["rtdl"], state);
                     reply["content"] = json!(format!("Next: {}.", goal.description));
                     reply["rtdl_description"] = json!(goal.description);
                     reply["rtdl"]["description"] = json!(goal.description);
@@ -1569,6 +1737,7 @@ impl TaskMemory {
                         "spans": spans,
                         "bound": bound,
                         "steps": steps.len(),
+                        "stripped_redundant_nav": stripped_redundant_nav,
                     }));
                     self.serving = true;
                     self.served_whole = false;
@@ -3321,6 +3490,9 @@ impl TaskMemory {
         if let Some(handle) = self.prefetch.take() {
             handle.abort();
         }
+        if let Some(handle) = self.subtask_prefetch.take() {
+            handle.abort();
+        }
         let owner_of = |s: &Segment| {
             let (plan_id, _) = s.plan.as_ref()?;
             tasks.task_of_tree(plan_id)
@@ -3858,6 +4030,64 @@ fn adapt_subtask_tree_for_goal(tree: &mut Value, goal: &subtasks::GoalCandidate)
         }
         _ => {}
     }
+}
+
+/// Strip a redundant leading static-coordinate `navigate` node from a mid-task
+/// subtask sequence when the robot is already standing within `1.25 m` of that
+/// anchor pose (e.g. `AfterFind` replaying a stored table approach after Tree 0
+/// already arrived there). Never strips dynamic `{"var": ...}` goals produced
+/// by `scene_goal_near` or nodes whose `bind` variable is referenced downstream.
+const REDUNDANT_NAV_M: f64 = 1.25;
+
+fn strip_redundant_leading_nav(tree: &mut Value, state: &Value) -> bool {
+    let Some(robot) = robot_at(state) else {
+        return false;
+    };
+    if tree.get("op").and_then(Value::as_str) != Some("sequence") {
+        return false;
+    }
+    let Some(children) = tree.get_mut("children").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if children.len() < 2 {
+        return false;
+    }
+    let first = &children[0];
+    if first.get("op").and_then(Value::as_str) != Some("do") {
+        return false;
+    }
+    let cap = first.get("cap").and_then(Value::as_str).unwrap_or("");
+    if !cap.ends_with("navigate") {
+        return false;
+    }
+    let goal = &first["args"]["goal"];
+    if goal.get("var").is_some() {
+        return false;
+    }
+    let Some(goal_pt) = position(goal) else {
+        return false;
+    };
+    if distance(robot, goal_pt) > REDUNDANT_NAV_M {
+        return false;
+    }
+    if let Some(bind_name) = first.get("bind").and_then(Value::as_str) {
+        let mut refs = HashSet::new();
+        for ch in &children[1..] {
+            for v in nodes(ch) {
+                if let Some(obj) = v.as_object()
+                    && crate::expression::is_reference(obj)
+                    && let Some(name) = obj.get("var").and_then(Value::as_str)
+                {
+                    refs.insert(name.to_string());
+                }
+            }
+        }
+        if refs.contains(bind_name) {
+            return false;
+        }
+    }
+    children.remove(0);
+    true
 }
 
 /// For `Inspect` subtasks, bind the navigation step directly to the exact
@@ -5247,6 +5477,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         }
     }
 
@@ -7017,6 +7249,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         };
         let state = json!({
             "places": [
@@ -7259,6 +7493,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         };
         // Tree 0 cold start: never skipped
         assert!(!mem.skip_after_fail_triggered());
@@ -7353,6 +7589,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         };
         let state = json!({
             "objects": {
@@ -7743,6 +7981,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         };
         let reply1 = mem1
             .serve_ranked_subtask(subtasks::Phase::Initial, laundry_goal, ranked1, &state)
@@ -7866,6 +8106,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         };
         let state = json!({
             "places": [
@@ -8108,6 +8350,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         };
         let state = json!({
             "places": {"kitchen": {"x": 2.0, "y": 1.0}, "table": {"x": 4.0, "y": 1.0}},
@@ -8231,6 +8475,8 @@ mod tests {
             serving_subtask_phase: None,
             serving_subtask_shape: None,
             served_subtask_shapes: Vec::new(),
+            subtask_prefetch: None,
+            prefetched_subtasks: HashMap::new(),
         }
     }
 
@@ -8577,5 +8823,274 @@ Tell me what is the largest object on the dishwasher";
             "3rd-person deliver offers Meet(living room): {:?}",
             cands_3p
         );
+    }
+
+    #[tokio::test]
+    async fn d3_opt_fused_pick_deliver_pick_place_fast_path_and_strip_nav() {
+        let state = json!({
+            "scene": {"state": {"pose_known": true, "x": 1.2, "y": -6.0}},
+            "places": [
+                {"name": "instruction point", "goal": goal(0.0, 0.0)},
+                {"name": "kitchen", "goal": goal(1.2, -6.0)},
+                {"name": "laundry", "goal": goal(-5.4, -0.4)},
+                {"name": "coffee table", "goal": goal(-2.3, -6.7)},
+                {"name": "kitchen trash bin", "goal": goal(2.2, -4.1)},
+            ],
+            "rooms_of": {
+                "coffee table": "living room",
+                "kitchen trash bin": "kitchen",
+            },
+            "objects": {
+                "kitchen": [
+                    {"id": "scene.object.0230", "label": "pepsi"},
+                    {"id": "scene.object.0272", "label": "cup"},
+                ],
+                "laundry": [
+                    {"id": "scene.object.0149", "label": "hand_towel"},
+                ],
+            },
+        });
+        let ep_places: HashMap<String, Point> = [
+            ("instruction point".into(), (0.0, 0.0)),
+            ("kitchen".into(), (1.2, -6.0)),
+            ("laundry".into(), (-5.4, -0.4)),
+            ("coffee table".into(), (-2.3, -6.7)),
+            ("kitchen trash bin".into(), (2.2, -4.1)),
+        ]
+        .into_iter()
+        .collect();
+
+        // Episode A: goal_near -> nav(var) -> pick -> nav(home) -> place(Adel) (pick_deliver)
+        let seg1_deliver = json!({
+            "content": "Pick and deliver",
+            "rtdl": {
+                "op": "sequence",
+                "children": [
+                    {"op": "do", "cap": "scene.scene_goal_near", "args": {"object_id": {"var": "aaaa-2", "path": ["objects", 0, "id"]}}, "bind": "approach"},
+                    {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": {"var": "approach", "path": ["goal"]}}},
+                    {"op": "do", "cap": "manipulation.manipulation_pick", "args": {"object": "pepsi"}},
+                    {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(0.0, 0.0)}},
+                    {"op": "do", "cap": "manipulation.manipulation_place", "args": {"target": "Adel"}},
+                ]
+            },
+            "task_updates": [],
+        });
+        // Episode B: goal_near -> nav(var) -> pick -> nav(trash) -> place(trash) -> nav(home) (pick_place)
+        let seg1_place = json!({
+            "content": "Pick, trash, and return",
+            "rtdl": {
+                "op": "sequence",
+                "children": [
+                    {"op": "do", "cap": "scene.scene_goal_near", "args": {"object_id": {"var": "bbbb-2", "path": ["objects", 0, "id"]}}, "bind": "approach"},
+                    {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": {"var": "approach", "path": ["goal"]}}},
+                    {"op": "do", "cap": "manipulation.manipulation_pick", "args": {"object": "pepsi"}},
+                    {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(2.2, -4.1)}},
+                    {"op": "do", "cap": "manipulation.manipulation_place", "args": {"target": "kitchen trash bin"}},
+                    {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(0.0, 0.0)}},
+                ]
+            },
+            "task_updates": [],
+        });
+        let seg0_find = |op_id: &str| Segment {
+            reply: json!({
+                "content": "Find",
+                "rtdl": {"op": "sequence", "children": [
+                    {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(1.2, -6.0)}},
+                    {"op": "do", "cap": "scene.scene_find", "args": {"label": "pepsi", "region": "kitchen"}},
+                ]},
+                "task_updates": [],
+            })
+            .to_string(),
+            contracts: vec![
+                "robonix/service/navigation/navigate".into(),
+                "robonix/system/scene/find".into(),
+            ],
+            op_ids: vec!["nav-0".into(), op_id.into()],
+            signature: vec!["ok".into(), "ok".into()],
+            places: ep_places.clone(),
+            robot: Some((0.0, 0.0)),
+            ..Default::default()
+        };
+
+        let ep_deliver = Episode {
+            command: "Locate a pepsi in the kitchen then get it and bring it to me".into(),
+            when: 1.0,
+            segments: vec![
+                seg0_find("aaaa-2"),
+                Segment {
+                    reply: seg1_deliver.to_string(),
+                    contracts: vec![
+                        "robonix/system/scene/goal_near".into(),
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/pick".into(),
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/place".into(),
+                    ],
+                    op_ids: vec!["d1".into(), "d2".into(), "d3".into(), "d4".into(), "d5".into()],
+                    signature: vec!["ok".into(); 5],
+                    places: ep_places.clone(),
+                    robot: Some((1.2, -6.0)),
+                    ..Default::default()
+                },
+            ],
+            subtasks: Vec::new(),
+        };
+        let ep_place = Episode {
+            command: "Find a drink in the kitchen then fetch it and throw it in the trash".into(),
+            when: 2.0,
+            segments: vec![
+                seg0_find("bbbb-2"),
+                Segment {
+                    reply: seg1_place.to_string(),
+                    contracts: vec![
+                        "robonix/system/scene/goal_near".into(),
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/pick".into(),
+                        "robonix/service/navigation/navigate".into(),
+                        "robonix/skill/manipulation/place".into(),
+                        "robonix/service/navigation/navigate".into(),
+                    ],
+                    op_ids: vec!["p1".into(), "p2".into(), "p3".into(), "p4".into(), "p5".into(), "p6".into()],
+                    signature: vec!["ok".into(); 6],
+                    places: ep_places.clone(),
+                    robot: Some((1.2, -6.0)),
+                    ..Default::default()
+                },
+            ],
+            subtasks: Vec::new(),
+        };
+
+        let kept = vec![ep_deliver, ep_place];
+        let sps = subtasks::index_programs(&kept);
+        assert!(sps.iter().any(|p| p.intent == "pick_deliver"), "must index pick_deliver");
+        assert!(sps.iter().any(|p| p.intent == "pick_place"), "must index pick_place");
+
+        // 1. AfterFind on a user-delivery command selects fused PickDeliver + fast-paths in 0ms.
+        let cmd_del = "Get a cup from the kitchen and give it to me";
+        let ent_del = subtasks::extract_entities(cmd_del, &state, &kept, &[]);
+        let run_find = vec![seg0_find("cccc-2")];
+        let mut outputs = HashMap::new();
+        outputs.insert(
+            "cccc-2".into(),
+            json!({"objects": [{"id": "scene.object.0272", "label": "cup"}]}).to_string(),
+        );
+        let cands_del = subtasks::build_candidates_for_run(
+            cmd_del,
+            subtasks::Phase::AfterFind,
+            &ent_del,
+            &sps,
+            &state,
+            &HashSet::new(),
+            &run_find,
+            &outputs,
+        );
+        assert_eq!(cands_del.len(), 1);
+        assert_eq!(cands_del[0].family, subtasks::IntentFamily::PickDeliver);
+        assert!(subtasks::can_fast_select_single(
+            cmd_del,
+            subtasks::Phase::AfterFind,
+            &ent_del,
+            &cands_del[0]
+        ));
+
+        // 2. AfterFind on a category + furniture command resolves category -> hand_towel and emits PickPlace.
+        let cmd_pl = "Navigate to the laundry then locate a fabric and take it and place it on the coffee table";
+        let ent_pl = subtasks::extract_entities(cmd_pl, &state, &kept, &[]);
+        let mut out_towel = HashMap::new();
+        out_towel.insert(
+            "cccc-2".into(),
+            json!({"objects": [{"id": "scene.object.0149", "label": "hand_towel"}]}).to_string(),
+        );
+        let cands_pl = subtasks::build_candidates_for_run(
+            cmd_pl,
+            subtasks::Phase::AfterFind,
+            &ent_pl,
+            &sps,
+            &state,
+            &HashSet::new(),
+            &run_find,
+            &out_towel,
+        );
+        assert_eq!(cands_pl.len(), 1);
+        assert_eq!(cands_pl[0].family, subtasks::IntentFamily::PickPlace);
+        assert_eq!(cands_pl[0].object.as_deref(), Some("hand towel"));
+        assert_eq!(cands_pl[0].place.as_deref(), Some("coffee table"));
+
+        // Instantiate fused PickPlace end-to-end (rebinds now-find, hand_towel, coffee table, keeps return_home).
+        let recs = records(&[], &sps, &[]);
+        let ranked_pl = subtasks::rank_programs_for_goal(&cands_pl[0], &sps, &kept, &recs, &state);
+        assert!(!ranked_pl.is_empty());
+        let mut mem = make_test_subtask_mem(cmd_pl, kept.clone(), sps.clone());
+        mem.run = run_find.clone();
+        mem.outputs = out_towel;
+        let served_pl = mem
+            .serve_ranked_subtask(subtasks::Phase::AfterFind, &cands_pl[0], ranked_pl, &state)
+            .await
+            .expect("fused pick_place must instantiate");
+        let dos_pl = crate::speculation::do_nodes(&served_pl["rtdl"]);
+        assert_eq!(dos_pl.len(), 6, "goal_near + nav + pick + nav + place + return_home");
+        assert_eq!(dos_pl[2]["args"]["object"], json!("hand_towel"));
+        assert_eq!(dos_pl[4]["args"]["target"], json!("coffee table"));
+        assert!(served_pl["rtdl"].to_string().contains("cccc-2"));
+
+        // 3. QA AfterFind must NOT offer Pick.
+        let cmd_qa = "Tell me how many fabrics there are on the coffee table";
+        let ent_qa = subtasks::extract_entities(cmd_qa, &state, &kept, &[]);
+        let cands_qa = subtasks::build_candidates_for_run(
+            cmd_qa,
+            subtasks::Phase::AfterFind,
+            &ent_qa,
+            &sps,
+            &state,
+            &HashSet::new(),
+            &run_find,
+            &outputs,
+        );
+        assert!(cands_qa.is_empty(), "QA tasks must never offer pick in AfterFind");
+
+        // 4. `can_fast_select_single` rejects follow/guide commands.
+        let cmd_follow = "Meet Morgan in the laundry and follow her to the kitchen";
+        let dummy_cand = subtasks::GoalCandidate {
+            family: subtasks::IntentFamily::ReturnHome,
+            description: "Return to the instruction point".into(),
+            object: None,
+            place: None,
+        };
+        assert!(!subtasks::can_fast_select_single(
+            cmd_follow,
+            subtasks::Phase::AfterMeet,
+            &ent_del,
+            &dummy_cand
+        ));
+
+        // 5. `strip_redundant_leading_nav` strips static nav <= 1.25m, preserves dynamic nav & far nav.
+        let mut near_static = json!({
+            "op": "sequence",
+            "children": [
+                {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(1.5, -5.8)}},
+                {"op": "do", "cap": "manipulation.manipulation_pick", "args": {"object": "cup"}},
+            ]
+        });
+        assert!(strip_redundant_leading_nav(&mut near_static, &state));
+        assert_eq!(near_static["children"].as_array().unwrap().len(), 1);
+
+        let mut far_static = json!({
+            "op": "sequence",
+            "children": [
+                {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": goal(-5.4, -0.4)}},
+                {"op": "do", "cap": "manipulation.manipulation_pick", "args": {"object": "cup"}},
+            ]
+        });
+        assert!(!strip_redundant_leading_nav(&mut far_static, &state));
+        assert_eq!(far_static["children"].as_array().unwrap().len(), 2);
+
+        let mut dyn_nav = json!({
+            "op": "sequence",
+            "children": [
+                {"op": "do", "cap": "nav2.navigation_navigate", "args": {"goal": {"var": "approach", "path": ["goal"]}}},
+                {"op": "do", "cap": "manipulation.manipulation_pick", "args": {"object": "cup"}},
+            ]
+        });
+        assert!(!strip_redundant_leading_nav(&mut dyn_nav, &state));
     }
 }
